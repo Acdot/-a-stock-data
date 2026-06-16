@@ -1,0 +1,63 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from app.data_sources import build_research, build_valuation, normalize_code, schedule_refresh, start_background_updater
+
+
+ROOT = Path(__file__).resolve().parent.parent
+STATIC_DIR = ROOT / "static"
+
+app = FastAPI(title="公司估值平台", version="0.1.0")
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+
+@app.on_event("startup")
+def startup() -> None:
+    start_background_updater()
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/valuation/{code}")
+def valuation(code: str) -> dict:
+    try:
+        normalize_code(code)
+        return build_valuation(code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"数据源请求失败：{exc}") from exc
+
+
+@app.get("/api/research/{code}")
+def research(code: str) -> dict:
+    try:
+        normalize_code(code)
+        return build_research(code)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"数据源请求失败：{exc}") from exc
+
+
+@app.post("/api/refresh/{code}")
+def refresh(code: str) -> dict:
+    try:
+        normalized = normalize_code(code)
+        scheduled = schedule_refresh(normalized)
+        return {"status": "queued" if scheduled else "already_queued", "code": normalized}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

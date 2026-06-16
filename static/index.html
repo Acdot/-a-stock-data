@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>公司研究工作台</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <h1>公司研究工作台</h1>
+          <p id="data-line">行情、财报、研报、公告、分红、股东与解禁数据</p>
+          <p id="date-line" class="date-line"></p>
+        </div>
+        <form id="search-form" class="search">
+          <input id="stock-code" name="code" inputmode="numeric" maxlength="6" value="600519" />
+          <button type="submit">查询</button>
+        </form>
+      </section>
+
+      <section id="status" class="status" hidden></section>
+
+      <section id="result" hidden>
+        <section class="summary-band">
+          <div class="identity">
+            <span id="stock-code-label"></span>
+            <h2 id="stock-name"></h2>
+            <p id="company-meta"></p>
+          </div>
+          <div class="quote-strip">
+            <div>
+              <span>现价</span>
+              <strong id="stock-price"></strong>
+            </div>
+            <div>
+              <span>涨跌幅</span>
+              <strong id="stock-change"></strong>
+            </div>
+            <div>
+              <span>综合评分</span>
+              <strong id="total-score"></strong>
+            </div>
+            <div>
+              <span>研究结论</span>
+              <strong id="conclusion"></strong>
+            </div>
+          </div>
+        </section>
+
+        <section class="score-grid" id="score-grid"></section>
+
+        <section class="two-column">
+          <article class="panel">
+            <div class="panel-head">
+              <h3>核心财务</h3>
+              <span id="financial-date"></span>
+            </div>
+            <dl id="financial-list" class="kv"></dl>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <h3>估值快照</h3>
+            </div>
+            <dl id="valuation-list" class="kv"></dl>
+          </article>
+        </section>
+
+        <section class="two-column">
+          <article class="panel">
+            <div class="panel-head">
+              <h3>概念与行业</h3>
+              <span id="concept-count"></span>
+            </div>
+            <div id="concept-tags" class="tags"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <h3>数据源状态</h3>
+            </div>
+            <div id="source-status" class="source-list"></div>
+          </article>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h3>定性证据</h3>
+            <span id="qualitative-count"></span>
+          </div>
+          <div id="qualitative-list" class="compact-list"></div>
+        </section>
+
+        <section class="three-column">
+          <article class="panel">
+            <div class="panel-head">
+              <h3>机构研报</h3>
+            </div>
+            <div id="reports-list" class="compact-list"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <h3>公告</h3>
+            </div>
+            <div id="announcements-list" class="compact-list"></div>
+          </article>
+          <article class="panel">
+            <div class="panel-head">
+              <h3>事件与筹码</h3>
+            </div>
+            <div id="event-list" class="compact-list"></div>
+          </article>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h3>利润表摘要</h3>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>报告期</th>
+                  <th>营业收入</th>
+                  <th>净利润</th>
+                  <th>营收同比</th>
+                </tr>
+              </thead>
+              <tbody id="income-table"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </main>
+    <script src="/static/app.js"></script>
+  </body>
+</html>
