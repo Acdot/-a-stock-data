@@ -94,7 +94,7 @@ function renderScoreCards(scores) {
       const contextEvidence = evidenceItems.filter((item) => !resultEvidence.includes(item));
       const visibleEvidence = [...contextEvidence.slice(0, 1), ...resultEvidence.slice(0, 2)];
       const metrics = Object.entries(card.metrics || {})
-        .slice(0, 4)
+        .slice(0, 5)
         .map(
           ([key, value]) => `
             <li>

@@ -880,6 +880,7 @@ def confidence_from_data(available: int, expected: int) -> str:
 BASE_THRESHOLDS = {
     "debt_good": 60,
     "debt_risk": 70,
+    "debt_trend_max": 5,
     "current_ratio": 1,
     "cash_debt": 0.2,
     "cash_profit": 0.8,
@@ -928,6 +929,7 @@ TYPE_PROFILES = {
         "name": "消费品牌类",
         "thresholds": {
             "debt_good": 55,
+            "debt_trend_max": 5,
             "gross_margin": 45,
             "net_margin": 15,
             "roe": 15,
@@ -942,6 +944,7 @@ TYPE_PROFILES = {
         "name": "制造成长类",
         "thresholds": {
             "gross_margin": 20,
+            "debt_trend_max": 8,
             "net_margin": 6,
             "roe": 10,
             "pe_max": 45,
@@ -958,6 +961,7 @@ TYPE_PROFILES = {
         "name": "软件轻资产类",
         "thresholds": {
             "debt_good": 50,
+            "debt_trend_max": 5,
             "gross_margin": 45,
             "net_margin": 8,
             "roe": 10,
@@ -975,6 +979,7 @@ TYPE_PROFILES = {
         "name": "周期资源类",
         "thresholds": {
             "gross_margin": 15,
+            "debt_trend_max": 10,
             "net_margin": 5,
             "roe": 10,
             "pe_max": 15,
@@ -990,6 +995,9 @@ TYPE_PROFILES = {
         "thresholds": {
             "debt_good": 70,
             "debt_risk": 80,
+            "debt_trend_max": 8,
+            "current_ratio": 0.2,
+            "cash_debt": 0.01,
             "gross_margin": 20,
             "net_margin": 6,
             "roe": 8,
@@ -1613,6 +1621,12 @@ def build_scorecards(
     annual_net_margins: list[float] = []
     annual_cash_profit_ratios: list[float] = []
     annual_roes: list[float] = []
+    annual_debt_ratios: list[float] = []
+    for balance_row in annual_records(balance_sheet)[:4]:
+        annual_assets = to_float(balance_row.get("资产总计"))
+        annual_liabilities = to_float(balance_row.get("负债合计"))
+        if annual_assets and annual_liabilities is not None:
+            annual_debt_ratios.append(annual_liabilities / annual_assets * 100)
     for row in annual_income[:4]:
         report_date = row.get("report_date")
         annual_revenue = to_float(row.get("营业收入"))
@@ -1640,6 +1654,11 @@ def build_scorecards(
     annual_cash_profit_avg = average(annual_cash_profit_ratios)
     annual_roe_latest = annual_roes[0] if annual_roes else None
     annual_roe_avg = average(annual_roes)
+    annual_debt_ratio_latest = annual_debt_ratios[0] if annual_debt_ratios else None
+    annual_debt_ratio_avg = average(annual_debt_ratios)
+    annual_debt_ratio_change = (
+        annual_debt_ratios[0] - annual_debt_ratios[-1] if len(annual_debt_ratios) >= 2 else None
+    )
     annual_label = annual_period_label(income_statement)
     latest_income_label = str(income_statement[0].get("report_date", "")) if income_statement else ""
     latest_balance_label = str(balance_sheet[0].get("report_date", "")) if balance_sheet else ""
@@ -1673,7 +1692,9 @@ def build_scorecards(
     latest_announcement = (extended.get("announcements") or [{}])[0] if extended.get("announcements") else {}
     latest_report = (extended.get("reports") or [{}])[0] if extended.get("reports") else {}
     qualitative = build_qualitative_evidence(extended)
-    resilience_available = sum(v is not None for v in [debt_ratio, current_ratio, cash_debt_ratio, cash_profit_ratio])
+    resilience_available = sum(
+        v is not None for v in [debt_ratio, annual_debt_ratio_change, current_ratio, cash_debt_ratio, cash_profit_ratio]
+    )
     growth_available = sum(
         v is not None
         for v in [revenue_cagr, net_profit_cagr, revenue_growth_stability, profit_growth_stability]
@@ -1701,6 +1722,7 @@ def build_scorecards(
     dividend_required = thresholds["dividend_yield"] > 0
     resilience_checks = [
         (f"资产负债率低于 {safe_round(thresholds['debt_good'])}%", None if debt_ratio is None else debt_ratio < thresholds["debt_good"]),
+        (f"年报负债率上升不超过 {safe_round(thresholds['debt_trend_max'])} 个百分点", None if annual_debt_ratio_change is None else annual_debt_ratio_change <= thresholds["debt_trend_max"]),
         (f"流动比率高于 {safe_round(thresholds['current_ratio'])} 倍", None if current_ratio is None else current_ratio > thresholds["current_ratio"]),
         (f"现金/负债高于 {safe_round(thresholds['cash_debt'])} 倍", None if cash_debt_ratio is None else cash_debt_ratio > thresholds["cash_debt"]),
         (f"年报经营现金流/净利润高于 {safe_round(thresholds['cash_profit'])} 倍", None if cash_profit_ratio is None else cash_profit_ratio > thresholds["cash_profit"]),
@@ -1764,6 +1786,7 @@ def build_scorecards(
             "confidence": "低" if is_financial else confidence_from_data(resilience_available, 4),
             "metrics": {
                 "资产负债率": metric(debt_ratio, "%", source=latest_balance_label),
+                "年报负债率变化": metric(annual_debt_ratio_change, "百分点", source=annual_label),
                 "流动比率": metric(current_ratio, "倍", source=latest_balance_label),
                 "现金/负债": metric(cash_debt_ratio, "倍", source=latest_balance_label),
                 "经营现金流/净利润": metric(cash_profit_ratio, "倍", source=f"{latest_annual_cash_label} / {latest_annual_income_label}"),
