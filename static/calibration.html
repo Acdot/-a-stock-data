@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>迭代校准</title>
+    <link rel="stylesheet" href="/static/styles.css?v=20260617-pehist" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="topbar">
+        <div>
+          <h1>迭代校准</h1>
+          <p>样本回测、建档进度和规则校准，不参与单家公司主研究页</p>
+          <p class="date-line">当前用于检查评分规则是否稳定、是否误伤样本、是否需要调整阈值。</p>
+        </div>
+        <div class="top-actions">
+          <a class="nav-link" href="/">返回研究台</a>
+        </div>
+      </section>
+
+      <section id="calibration-status" class="status" hidden></section>
+
+      <section class="two-column">
+        <article class="panel">
+          <div class="panel-head">
+            <h3>样本组校准</h3>
+            <span>按行业样本池</span>
+          </div>
+          <div id="group-calibration" class="calibration-list"></div>
+        </article>
+        <article class="panel">
+          <div class="panel-head">
+            <h3>建档进度</h3>
+            <span id="build-progress-summary"></span>
+          </div>
+          <div id="build-progress" class="progress-panel"></div>
+        </article>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h3>样本回测</h3>
+          <span id="backtest-summary"></span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>代码</th>
+                <th>名称</th>
+                <th>类型</th>
+                <th>样本组</th>
+                <th>总分</th>
+                <th>抗压</th>
+                <th>增长</th>
+                <th>质量</th>
+                <th>估值</th>
+                <th>风险</th>
+                <th>主要问题</th>
+                <th>结论</th>
+              </tr>
+            </thead>
+            <tbody id="backtest-table"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+    <script src="/static/calibration.js?v=20260617-pehist"></script>
+  </body>
+</html>

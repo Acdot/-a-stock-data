@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>公司研究工作台</title>
-    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/styles.css?v=20260617-pehist" />
   </head>
   <body>
     <main class="shell">
@@ -14,10 +14,13 @@
           <p id="data-line">行情、财报、研报、公告、分红、股东与解禁数据</p>
           <p id="date-line" class="date-line"></p>
         </div>
-        <form id="search-form" class="search">
-          <input id="stock-code" name="code" inputmode="numeric" maxlength="6" value="600519" />
-          <button type="submit">查询</button>
-        </form>
+        <div class="top-actions">
+          <a class="nav-link" href="/calibration">迭代校准</a>
+          <form id="search-form" class="search">
+            <input id="stock-code" name="code" inputmode="numeric" maxlength="6" value="600519" />
+            <button type="submit">查询</button>
+          </form>
+        </div>
       </section>
 
       <section id="status" class="status" hidden></section>
@@ -132,6 +135,6 @@
         </section>
       </section>
     </main>
-    <script src="/static/app.js"></script>
+    <script src="/static/app.js?v=20260617-pehist"></script>
   </body>
 </html>

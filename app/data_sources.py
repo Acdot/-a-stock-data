@@ -22,6 +22,7 @@ CNINFO_ORGID_MAP: dict[str, str] = {}
 CACHE_DIR = Path(__file__).resolve().parent.parent / ".cache" / "data_sources"
 CACHE_TTL_SECONDS = {
     "quote": 60,
+    "pe_history": 86400,
     "income_statement": 86400,
     "balance_sheet": 86400,
     "cash_flow": 86400,
@@ -35,6 +36,7 @@ CACHE_TTL_SECONDS = {
 }
 CACHE_LABELS = {
     "quote": "行情",
+    "pe_history": "PE历史估值",
     "income_statement": "利润表",
     "balance_sheet": "资产负债表",
     "cash_flow": "现金流量表",
@@ -47,12 +49,37 @@ CACHE_LABELS = {
     "announcements": "公告",
 }
 CORE_SOURCE_NAMES = ["quote", "income_statement", "balance_sheet", "cash_flow", "company"]
+BACKTEST_SAMPLE_GROUPS = {
+    "消费品牌": ["600519", "000858", "000568", "600887", "603288", "000651"],
+    "制造成长": ["300750", "002594", "601012", "300274", "002371", "300124"],
+    "半导体科技": ["688981", "603501", "688012", "002475", "300782", "002415"],
+    "医药医疗": ["603259", "300760", "600276", "000538", "300015", "688235"],
+    "周期资源": ["601899", "600028", "601088", "600309", "600019", "600031"],
+    "公用分红": ["600900", "600886", "600674", "600795", "601985", "600027"],
+    "金融": ["000001", "601318", "600030", "300059", "600036", "601166", "601688", "601601"],
+    "地产基建": ["600512", "601668", "601390", "601186", "600048", "000002"],
+}
+BACKTEST_SAMPLE_CODES = [code for codes in BACKTEST_SAMPLE_GROUPS.values() for code in codes]
+BACKTEST_SAMPLE_GROUP_BY_CODE = {
+    code: group for group, codes in BACKTEST_SAMPLE_GROUPS.items() for code in codes
+}
+FINANCIAL_REPORT_PERIODS = 12
+FINANCIAL_REPORT_TYPE = "4"
 WATCHLIST_FILE = CACHE_DIR / "watchlist.json"
 REFRESH_QUEUE: Queue[str] = Queue()
 REFRESHING_CODES: set[str] = set()
 REFRESH_LOCK = threading.Lock()
 BACKGROUND_STARTED = False
-CACHE_VERSION = 2
+CACHE_VERSION = 3
+CACHE_ITEM_VERSIONS = {
+    "income_statement": 4,
+    "balance_sheet": 4,
+    "cash_flow": 4,
+}
+
+
+def cache_version_for(name: str) -> int:
+    return CACHE_ITEM_VERSIONS.get(name, CACHE_VERSION)
 
 
 def market_prefix(code: str) -> str:
@@ -152,7 +179,7 @@ def read_cache(code: str, name: str, *, allow_stale: bool = True) -> dict[str, A
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return None
-    if payload.get("version") != CACHE_VERSION:
+    if payload.get("version") != cache_version_for(name):
         return None
 
     fetched_at = to_float(payload.get("fetched_at"))
@@ -169,7 +196,7 @@ def write_cache(code: str, name: str, data: Any) -> None:
     payload = {
         "code": normalize_code(code),
         "name": name,
-        "version": CACHE_VERSION,
+        "version": cache_version_for(name),
         "fetched_at": time.time(),
         "fetched_at_text": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "data": data,
@@ -257,9 +284,10 @@ def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
     normalized = normalize_code(code)
     return [
         ("quote", lambda: tencent_quote(normalized)),
-        ("income_statement", lambda: sina_financial_report(normalized, "lrb", 20)),
-        ("balance_sheet", lambda: sina_financial_report(normalized, "fzb", 20)),
-        ("cash_flow", lambda: sina_financial_report(normalized, "llb", 20)),
+        ("pe_history", lambda: eastmoney_pe_history(normalized, 3000)),
+        ("income_statement", lambda: sina_financial_report(normalized, "lrb", FINANCIAL_REPORT_PERIODS)),
+        ("balance_sheet", lambda: sina_financial_report(normalized, "fzb", FINANCIAL_REPORT_PERIODS)),
+        ("cash_flow", lambda: sina_financial_report(normalized, "llb", FINANCIAL_REPORT_PERIODS)),
         ("company", lambda: eastmoney_stock_info(normalized)),
         ("concepts", lambda: eastmoney_concept_blocks(normalized)),
         ("reports", lambda: eastmoney_reports(normalized, 12)),
@@ -485,18 +513,18 @@ def eastmoney_realtime_quote(code: str) -> dict[str, Any]:
     }
 
 
-def sina_financial_report(code: str, report_type: str, periods: int = 8) -> list[dict[str, Any]]:
+def sina_financial_report(code: str, report_type: str, periods: int = 8, period_type: str = FINANCIAL_REPORT_TYPE) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
     paper_code = f"{market_prefix(normalized)}{normalized}"
     base_url = "http://quotes.sina.cn/cn/api/openapi.php/CompanyFinanceService.getFinanceReport2022"
     params = {
         "paperCode": paper_code,
         "source": report_type,
-        "type": "0",
+        "type": period_type,
         "page": "1",
         "num": str(periods),
     }
-    payload = urlopen_json(f"{base_url}?{urllib.parse.urlencode(params)}", retries=1, timeout=10)
+    payload = urlopen_json(f"{base_url}?{urllib.parse.urlencode(params)}", retries=2, timeout=18)
     report_list = payload.get("result", {}).get("data", {}).get("report_list", {}) or {}
 
     rows: list[dict[str, Any]] = []
@@ -565,6 +593,40 @@ def eastmoney_stock_info(code: str) -> dict[str, Any]:
         "list_date": str(data.get("f189", "")),
         "price": data.get("f43"),
     }
+
+
+def eastmoney_pe_history(code: str, page_size: int = 3000) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    payload = eastmoney_json(
+        "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+        {
+            "reportName": "RPT_VALUEANALYSIS_DET",
+            "columns": "ALL",
+            "filter": f'(SECURITY_CODE="{normalized}")',
+            "pageNumber": "1",
+            "pageSize": str(page_size),
+            "sortColumns": "TRADE_DATE",
+            "sortTypes": "-1",
+            "source": "HSF10",
+            "client": "PC",
+        },
+        timeout=30,
+    )
+    rows = (payload.get("result") or {}).get("data") or []
+    parsed: list[dict[str, Any]] = []
+    for row in rows:
+        parsed.append(
+            {
+                "date": str(row.get("TRADE_DATE", ""))[:10],
+                "close": to_float(row.get("CLOSE_PRICE")),
+                "pe_ttm": to_float(row.get("PE_TTM")),
+                "pe_lar": to_float(row.get("PE_LAR")),
+                "pb": to_float(row.get("PB_MRQ")),
+                "ps_ttm": to_float(row.get("PS_TTM")),
+                "market_cap_yi": safe_round((to_float(row.get("TOTAL_MARKET_CAP")) or 0) / 100000000, 2),
+            }
+        )
+    return parsed
 
 
 def eastmoney_reports(code: str, page_size: int = 20) -> list[dict[str, Any]]:
@@ -838,6 +900,41 @@ def cagr(records: list[dict[str, Any]], key: str) -> float | None:
     return (float(latest) / float(base)) ** (1 / years) - 1
 
 
+def cagr_span(records: list[dict[str, Any]], key: str, *, max_years: int, min_years: int = 2) -> float | None:
+    rows = [row for row in annual_records(records) if isinstance(row.get(key), (int, float))]
+    if len(rows) < min_years + 1:
+        return None
+    end = min(len(rows) - 1, max_years)
+    if end < min_years:
+        return None
+    latest = rows[0][key]
+    base = rows[end][key]
+    if not latest or not base or base <= 0 or latest <= 0:
+        return None
+    return (float(latest) / float(base)) ** (1 / end) - 1
+
+
+def growth_trend_ok(recent_cagr: float | None, long_cagr: float | None, yoy_values: list[float]) -> bool | None:
+    yoy_improving = None
+    if len(yoy_values) >= 2:
+        prior_avg = average(yoy_values[1:4])
+        if prior_avg is not None:
+            yoy_improving = yoy_values[0] >= prior_avg
+    if recent_cagr is not None and long_cagr is not None:
+        if long_cagr <= 0:
+            return recent_cagr > 0 or yoy_improving is True
+        return recent_cagr >= long_cagr * 0.7 or (recent_cagr > 0 and yoy_improving is True)
+    if yoy_improving is not None:
+        return yoy_improving
+    return None
+
+
+def trend_gap(recent_cagr: float | None, long_cagr: float | None) -> float | None:
+    if recent_cagr is None or long_cagr is None:
+        return None
+    return (recent_cagr - long_cagr) * 100
+
+
 def score_from_checks(checks: list[bool]) -> int:
     if not checks:
         return 1
@@ -860,7 +957,7 @@ def check_notes(checks: list[tuple[str, bool | None]], *, limit: int = 3) -> lis
     pending = [label for label, passed in checks if passed is None]
     notes: list[str] = []
     if failed:
-        notes.append(f"扣分项：{'；'.join(failed[:limit])}。")
+        notes.append(f"未达标：{'；'.join(failed[:limit])}。")
     if pending:
         notes.append(f"待取数：{'；'.join(pending[:limit])}。")
     if not notes:
@@ -888,6 +985,7 @@ BASE_THRESHOLDS = {
     "profit_yoy": 0.05,
     "revenue_cagr": 0.08,
     "profit_cagr": 0.08,
+    "growth_stability": 0.75,
     "gross_margin": 30,
     "net_margin": 10,
     "roe": 12,
@@ -940,6 +1038,23 @@ TYPE_PROFILES = {
         },
         "weights": {"moat_proxy": 1.3, "valuation_safety": 1.1, "growth": 0.9},
     },
+    "healthcare": {
+        "name": "医药医疗类",
+        "thresholds": {
+            "debt_good": 50,
+            "debt_trend_max": 5,
+            "gross_margin": 45,
+            "net_margin": 10,
+            "roe": 10,
+            "pe_max": 45,
+            "pb_max": 6,
+            "revenue_cagr": 0.08,
+            "profit_cagr": 0.08,
+            "growth_stability": 0.67,
+            "dividend_yield": 0,
+        },
+        "weights": {"moat_proxy": 1.2, "growth": 1.1, "valuation_safety": 0.9},
+    },
     "manufacturing_growth": {
         "name": "制造成长类",
         "thresholds": {
@@ -987,8 +1102,29 @@ TYPE_PROFILES = {
             "dividend_yield": 3,
             "revenue_cagr": 0.03,
             "profit_cagr": 0.03,
+            "growth_stability": 0.5,
         },
         "weights": {"valuation_safety": 1.35, "risk": 1.25, "growth": 0.75},
+    },
+    "construction_infrastructure": {
+        "name": "基建工程类",
+        "thresholds": {
+            "debt_good": 75,
+            "debt_risk": 85,
+            "debt_trend_max": 8,
+            "current_ratio": 0.9,
+            "cash_debt": 0.05,
+            "gross_margin": 10,
+            "net_margin": 3,
+            "roe": 7,
+            "pe_max": 18,
+            "pb_max": 2,
+            "dividend_yield": 1,
+            "revenue_cagr": 0.03,
+            "profit_cagr": 0.03,
+            "growth_stability": 0.5,
+        },
+        "weights": {"financial_resilience": 1.25, "valuation_safety": 1.15, "growth": 0.8},
     },
     "utility_dividend": {
         "name": "公用事业/稳定分红类",
@@ -1008,6 +1144,7 @@ TYPE_PROFILES = {
             "profit_yoy": 0.02,
             "revenue_cagr": 0.03,
             "profit_cagr": 0.03,
+            "growth_stability": 0.5,
         },
         "weights": {"financial_resilience": 1.25, "valuation_safety": 1.25, "growth": 0.65},
     },
@@ -1026,11 +1163,15 @@ TYPE_PROFILES = {
 TYPE_KEYWORDS = [
     ("financial", ["银行", "保险", "证券", "券商", "多元金融", "金融"]),
     ("cyclical", ["煤炭", "有色", "钢铁", "化工", "石油", "航运", "港口", "稀土", "金属", "采掘"]),
+    ("construction_infrastructure", ["基础建设", "工程建设", "建筑", "基建", "装饰", "PPP", "水利建设"]),
+    ("healthcare", ["医药", "医疗", "CXO", "创新药", "生物制品", "医疗器械", "化学制药"]),
     ("software_light_asset", ["软件", "互联网", "云计算", "人工智能", "信创", "游戏", "信息技术"]),
     ("manufacturing_growth", ["半导体", "新能源", "电池", "光伏", "机器人", "高端制造", "汽车零部件", "军工", "机械", "电子"]),
     ("utility_dividend", ["电力", "水务", "燃气", "高速", "公路", "铁路", "机场", "公用事业"]),
-    ("consumer_brand", ["白酒", "食品", "饮料", "家电", "消费", "旅游", "酒店", "免税", "调味", "医药"]),
+    ("consumer_brand", ["白酒", "食品", "饮料", "家电", "消费", "旅游", "酒店", "免税", "调味"]),
 ]
+
+CONCEPT_FINANCIAL_KEYWORDS = ["证券Ⅱ", "证券Ⅲ", "非银金融", "券商概念", "银行Ⅱ", "银行Ⅲ", "保险Ⅱ", "保险Ⅲ", "多元金融"]
 
 
 def merge_profile(profile_id: str, rationale: str) -> dict[str, Any]:
@@ -1055,6 +1196,11 @@ def classify_company(company: dict[str, Any], concepts: dict[str, Any]) -> dict[
         if matched:
             return merge_profile(profile_id, f"行业命中关键词：{', '.join(matched[:3])}")
     for profile_id, keywords in TYPE_KEYWORDS:
+        if profile_id == "financial":
+            matched = [keyword for keyword in CONCEPT_FINANCIAL_KEYWORDS if keyword in tag_text]
+            if matched:
+                return merge_profile(profile_id, f"概念命中金融主业关键词：{', '.join(matched[:3])}")
+            continue
         matched = [keyword for keyword in keywords if keyword in tag_text]
         if matched:
             return merge_profile(profile_id, f"概念命中关键词：{', '.join(matched[:3])}")
@@ -1067,6 +1213,27 @@ def metric(value: Any, unit: str = "", digits: int = 2, source: str = "") -> dic
 
 def text_metric(value: Any, unit: str = "", source: str = "") -> dict[str, Any]:
     return {"value": value, "unit": unit, "source": source}
+
+
+def pe_history_summary(history: list[dict[str, Any]], current_pe: Any) -> dict[str, Any]:
+    values = [to_float(row.get("pe_ttm")) for row in history]
+    valid_values = [value for value in values if value is not None and value > 0]
+    current = to_float(current_pe)
+    percentile = None
+    if current is not None and current > 0 and len(valid_values) >= 120:
+        percentile = sum(1 for value in valid_values if value <= current) / len(valid_values) * 100
+    latest_date = history[0].get("date") if history else None
+    earliest_date = history[-1].get("date") if history else None
+    label = f"{earliest_date}至{latest_date}，{len(valid_values)}日" if earliest_date and latest_date else ""
+    return {
+        "current_pe": safe_round(current, 2),
+        "percentile": safe_round(percentile, 1),
+        "sample_count": len(history),
+        "valid_count": len(valid_values),
+        "start_date": earliest_date,
+        "end_date": latest_date,
+        "label": label,
+    }
 
 
 QUALITATIVE_RULES = {
@@ -1256,6 +1423,18 @@ def annual_period_label(records: list[dict[str, Any]], max_years: int = 4) -> st
     return f"{years[-1]}-{years[0]}年报" if len(years) > 1 else f"{years[0]}年报"
 
 
+def annual_span_label(records: list[dict[str, Any]], years: int) -> str:
+    rows = annual_records(records)
+    if not rows:
+        return "年报"
+    end = min(len(rows) - 1, years)
+    latest = str(rows[0].get("report_date", ""))[:4]
+    base = str(rows[end].get("report_date", ""))[:4]
+    if latest and base and latest != base:
+        return f"{base}-{latest}年报"
+    return f"{latest or base or '年报'}"
+
+
 def latest_annual_label(records: list[dict[str, Any]]) -> str:
     row = latest_annual_record(records)
     return str(row.get("report_date", "年报")) if row else "年报"
@@ -1332,6 +1511,9 @@ def build_financial_scorecards(
     latest_income = latest_annual_record(income_statement)
     latest_balance = latest_annual_record(balance_sheet)
     annual_label = annual_period_label(income_statement)
+    long_growth_label = annual_span_label(income_statement, 10)
+    recent_growth_label = annual_span_label(income_statement, 3)
+    trend_growth_label = f"{recent_growth_label} vs {long_growth_label}"
     latest_annual_income_label = latest_annual_label(income_statement)
     quote_label = quote.get("as_of") or "行情缓存"
     subtype = financial_subtype(income_statement, balance_sheet)
@@ -1371,25 +1553,45 @@ def build_financial_scorecards(
 
     revenue_cagr = cagr(income_statement, "营业收入")
     profit_cagr = cagr(income_statement, net_profit_key)
-    profit_growth_stability = positive_ratio(annual_values(income_statement, f"{net_profit_key}_yoy", 4))
-    revenue_growth_stability = positive_ratio(annual_values(income_statement, "营业收入_yoy", 4))
+    revenue_long_cagr = cagr_span(income_statement, "营业收入", max_years=10)
+    profit_long_cagr = cagr_span(income_statement, net_profit_key, max_years=10)
+    revenue_yoy_values = annual_values(income_statement, "营业收入_yoy", 5)
+    profit_yoy_values = annual_values(income_statement, f"{net_profit_key}_yoy", 5)
+    revenue_growth_stability = positive_ratio(revenue_yoy_values[:4])
+    profit_growth_stability = positive_ratio(profit_yoy_values[:4])
+    revenue_trend_ok = growth_trend_ok(revenue_cagr, revenue_long_cagr, revenue_yoy_values)
+    profit_trend_ok = growth_trend_ok(profit_cagr, profit_long_cagr, profit_yoy_values)
 
     latest_announcement = (extended.get("announcements") or [{}])[0] if extended.get("announcements") else {}
     latest_report = (extended.get("reports") or [{}])[0] if extended.get("reports") else {}
     qualitative = build_qualitative_evidence(extended)
+    pe_history = pe_history_summary(extended.get("pe_history") or [], quote.get("pe_ttm"))
+    pe_history_percentile = pe_history.get("percentile")
 
     resilience_available = sum(v is not None for v in [leverage, loan_deposit_ratio, reserve_loan_ratio, claims_premium_ratio])
-    growth_available = sum(v is not None for v in [revenue_cagr, profit_cagr, revenue_growth_stability, profit_growth_stability])
+    growth_available = sum(
+        v is not None
+        for v in [
+            revenue_long_cagr,
+            profit_long_cagr,
+            revenue_cagr,
+            profit_cagr,
+            revenue_trend_ok,
+            profit_trend_ok,
+            revenue_growth_stability,
+            profit_growth_stability,
+        ]
+    )
     quality_available = sum(v is not None for v in [roe_latest, fee_revenue_ratio, interest_revenue_ratio, investment_revenue_ratio])
     valuation_available = sum(v is not None for v in [quote.get("pe_ttm"), quote.get("pb"), roe_latest])
     risk_available = sum(v is not None for v in [credit_loss_revenue_ratio, leverage, quote.get("pe_ttm")])
 
     if subtype == "银行":
         resilience_checks = [
-            ("贷存比低于 90%", None if loan_deposit_ratio is None else loan_deposit_ratio < 90),
-            ("贷款拨备/贷款高于 2%", None if reserve_loan_ratio is None else reserve_loan_ratio > 2),
-            ("资产/权益低于 16 倍", None if leverage is None else leverage < 16),
-            ("净利息收入占比高于 50%", None if interest_revenue_ratio is None else interest_revenue_ratio > 50),
+            ("贷存比不高于 90%", None if loan_deposit_ratio is None else loan_deposit_ratio < 90),
+            ("贷款拨备/贷款不低于 2%", None if reserve_loan_ratio is None else reserve_loan_ratio > 2),
+            ("资产/权益不高于 16 倍", None if leverage is None else leverage < 16),
+            ("净利息收入占比不低于 50%", None if interest_revenue_ratio is None else interest_revenue_ratio > 50),
         ]
         resilience_metrics = {
             "贷存比": metric(loan_deposit_ratio, "%", source=latest_annual_income_label),
@@ -1399,9 +1601,9 @@ def build_financial_scorecards(
         }
     elif subtype == "保险":
         resilience_checks = [
-            ("赔付/保费低于 75%", None if claims_premium_ratio is None else claims_premium_ratio < 75),
-            ("资产/权益低于 14 倍", None if leverage is None else leverage < 14),
-            ("投资收益占比高于 10%", None if investment_revenue_ratio is None else investment_revenue_ratio > 10),
+            ("赔付/保费不高于 75%", None if claims_premium_ratio is None else claims_premium_ratio < 75),
+            ("资产/权益不高于 14 倍", None if leverage is None else leverage < 14),
+            ("投资收益占比不低于 10%", None if investment_revenue_ratio is None else investment_revenue_ratio > 10),
             ("已赚保费为正", None if premium is None else premium > 0),
         ]
         resilience_metrics = {
@@ -1412,10 +1614,10 @@ def build_financial_scorecards(
         }
     elif subtype == "券商":
         resilience_checks = [
-            ("资产/权益低于 6 倍", None if leverage is None else leverage < 6),
-            ("手续费收入占比高于 25%", None if fee_revenue_ratio is None else fee_revenue_ratio > 25),
-            ("投资收益占比低于 55%", None if investment_revenue_ratio is None else investment_revenue_ratio < 55),
-            ("年报 ROE 高于 6%", None if roe_latest is None else roe_latest > 6),
+            ("资产/权益不高于 6 倍", None if leverage is None else leverage < 6),
+            ("手续费收入占比不低于 25%", None if fee_revenue_ratio is None else fee_revenue_ratio > 25),
+            ("投资收益占比不高于 55%", None if investment_revenue_ratio is None else investment_revenue_ratio < 55),
+            ("年报 ROE 不低于 6%", None if roe_latest is None else roe_latest > 6),
         ]
         resilience_metrics = {
             "资产/权益": metric(leverage, "倍", source=latest_annual_income_label),
@@ -1425,10 +1627,10 @@ def build_financial_scorecards(
         }
     else:
         resilience_checks = [
-            ("资产/权益低于 14 倍", None if leverage is None else leverage < 14),
-            ("年报 ROE 高于 8%", None if roe_latest is None else roe_latest > 8),
-            ("投资收益占比低于 60%", None if investment_revenue_ratio is None else investment_revenue_ratio < 60),
-            ("经营现金流/净利润高于 -2 倍", None if ocf_profit_ratio is None else ocf_profit_ratio > -2),
+            ("资产/权益不高于 14 倍", None if leverage is None else leverage < 14),
+            ("年报 ROE 不低于 8%", None if roe_latest is None else roe_latest > 8),
+            ("投资收益占比不高于 60%", None if investment_revenue_ratio is None else investment_revenue_ratio < 60),
+            ("经营现金流/净利润不低于 -2 倍", None if ocf_profit_ratio is None else ocf_profit_ratio > -2),
         ]
         resilience_metrics = {
             "资产/权益": metric(leverage, "倍", source=latest_annual_income_label),
@@ -1439,43 +1641,49 @@ def build_financial_scorecards(
 
     resilience_available = sum(item.get("value") is not None for item in resilience_metrics.values())
     growth_checks = [
-        ("营收 CAGR 高于 3%", None if revenue_cagr is None else revenue_cagr > 0.03),
-        ("净利润 CAGR 高于 3%", None if profit_cagr is None else profit_cagr > 0.03),
+        ("十年营收 CAGR 不低于 3%", None if revenue_long_cagr is None else revenue_long_cagr > 0.03),
+        ("十年净利润 CAGR 不低于 3%", None if profit_long_cagr is None else profit_long_cagr > 0.03),
+        ("近三年营收 CAGR 不低于 2.25%", None if revenue_cagr is None else revenue_cagr > 0.0225),
+        ("近三年净利润 CAGR 不低于 2.25%", None if profit_cagr is None else profit_cagr > 0.0225),
+        ("营收增长趋势未明显恶化", revenue_trend_ok),
+        ("净利增长趋势未明显恶化", profit_trend_ok),
         ("营收正增长年占比不低于 50%", None if revenue_growth_stability is None else revenue_growth_stability >= 0.5),
         ("净利正增长年占比不低于 50%", None if profit_growth_stability is None else profit_growth_stability >= 0.5),
     ]
     if subtype == "银行":
         quality_checks = [
-            ("年报 ROE 高于 8%", None if roe_latest is None else roe_latest > 8),
-            ("净利息收入占比高于 50%", None if interest_revenue_ratio is None else interest_revenue_ratio > 50),
-            ("手续费收入占比高于 10%", None if fee_revenue_ratio is None else fee_revenue_ratio > 10),
-            ("投资收益占比低于 35%", None if investment_revenue_ratio is None else investment_revenue_ratio < 35),
+            ("年报 ROE 不低于 8%", None if roe_latest is None else roe_latest > 8),
+            ("净利息收入占比不低于 50%", None if interest_revenue_ratio is None else interest_revenue_ratio > 50),
+            ("手续费收入占比不低于 10%", None if fee_revenue_ratio is None else fee_revenue_ratio > 10),
+            ("投资收益占比不高于 35%", None if investment_revenue_ratio is None else investment_revenue_ratio < 35),
         ]
     elif subtype == "券商":
         quality_checks = [
-            ("年报 ROE 高于 8%", None if roe_latest is None else roe_latest > 8),
-            ("手续费收入占比高于 25%", None if fee_revenue_ratio is None else fee_revenue_ratio > 25),
-            ("投资收益占比低于 55%", None if investment_revenue_ratio is None else investment_revenue_ratio < 55),
-            ("资产/权益低于 7 倍", None if leverage is None else leverage < 7),
+            ("年报 ROE 不低于 8%", None if roe_latest is None else roe_latest > 8),
+            ("手续费收入占比不低于 25%", None if fee_revenue_ratio is None else fee_revenue_ratio > 25),
+            ("投资收益占比不高于 55%", None if investment_revenue_ratio is None else investment_revenue_ratio < 55),
+            ("资产/权益不高于 7 倍", None if leverage is None else leverage < 7),
         ]
     else:
         quality_checks = [
-            ("年报 ROE 高于 8%", None if roe_latest is None else roe_latest > 8),
-            ("投资收益占比高于 10%", None if investment_revenue_ratio is None else investment_revenue_ratio > 10),
-            ("资产/权益低于 14 倍", None if leverage is None else leverage < 14),
-            ("经营现金流/净利润高于 -2 倍", None if ocf_profit_ratio is None else ocf_profit_ratio > -2),
+            ("年报 ROE 不低于 8%", None if roe_latest is None else roe_latest > 8),
+            ("投资收益占比不低于 10%", None if investment_revenue_ratio is None else investment_revenue_ratio > 10),
+            ("资产/权益不高于 14 倍", None if leverage is None else leverage < 14),
+            ("经营现金流/净利润不低于 -2 倍", None if ocf_profit_ratio is None else ocf_profit_ratio > -2),
         ]
     quality_available = sum(passed is not None for _, passed in quality_checks)
     valuation_checks = [
-        ("PE TTM 低于 12 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < 12),
-        ("PB 低于 1.5 倍", None if quote.get("pb") is None else 0 < quote["pb"] < 1.5),
-        ("年报 ROE 高于 8%", None if roe_latest is None else roe_latest > 8),
+        ("PE TTM 不高于 12 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < 12),
+        ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+        ("PB 不高于 1.5 倍", None if quote.get("pb") is None else 0 < quote["pb"] < 1.5),
+        ("年报 ROE 不低于 8%", None if roe_latest is None else roe_latest > 8),
     ]
     risk_checks = [
-        ("信用减值/营收低于 20%", None if credit_loss_revenue_ratio is None else credit_loss_revenue_ratio < 20),
-        ("资产/权益低于 16 倍", None if leverage is None else leverage < 16),
+        ("信用减值/营收不高于 20%", None if credit_loss_revenue_ratio is None else credit_loss_revenue_ratio < 20),
+        ("资产/权益不高于 16 倍", None if leverage is None else leverage < 16),
         ("PE 为正或缺失", None if quote.get("pe_ttm") is None else quote.get("pe_ttm") > 0),
     ]
+    valuation_available = sum(passed is not None for _, passed in valuation_checks)
 
     return [
         {
@@ -1497,10 +1705,14 @@ def build_financial_scorecards(
             "name": "金融增长质量",
             "method": "多年年报规则评分",
             "score": score_or_pending(check_values(growth_checks), growth_available),
-            "confidence": confidence_from_data(growth_available, 4),
+            "confidence": confidence_from_data(growth_available, 8),
             "metrics": {
-                "营收CAGR": metric(revenue_cagr * 100 if revenue_cagr is not None else None, "%", source=annual_label),
-                "净利润CAGR": metric(profit_cagr * 100 if profit_cagr is not None else None, "%", source=annual_label),
+                "十年营收CAGR": metric(revenue_long_cagr * 100 if revenue_long_cagr is not None else None, "%", source=long_growth_label),
+                "十年净利润CAGR": metric(profit_long_cagr * 100 if profit_long_cagr is not None else None, "%", source=long_growth_label),
+                "近三年营收CAGR": metric(revenue_cagr * 100 if revenue_cagr is not None else None, "%", source=recent_growth_label),
+                "近三年净利润CAGR": metric(profit_cagr * 100 if profit_cagr is not None else None, "%", source=recent_growth_label),
+                "营收趋势差": metric(trend_gap(revenue_cagr, revenue_long_cagr), "百分点", source=trend_growth_label),
+                "净利趋势差": metric(trend_gap(profit_cagr, profit_long_cagr), "百分点", source=trend_growth_label),
                 "营收正增长年占比": metric(revenue_growth_stability * 100 if revenue_growth_stability is not None else None, "%", source=annual_label),
                 "净利正增长年占比": metric(profit_growth_stability * 100 if profit_growth_stability is not None else None, "%", source=annual_label),
             },
@@ -1530,9 +1742,10 @@ def build_financial_scorecards(
             "name": "金融估值安全垫",
             "method": "金融类估值规则评分",
             "score": score_or_pending(check_values(valuation_checks), valuation_available),
-            "confidence": confidence_from_data(valuation_available, 3),
+            "confidence": confidence_from_data(valuation_available, len(valuation_checks)),
             "metrics": {
                 "PE TTM": metric(quote.get("pe_ttm"), "倍", source=quote_label),
+                "PE历史分位": metric(pe_history_percentile, "%", source=pe_history.get("label", "")),
                 "PB": metric(quote.get("pb"), "倍", source=quote_label),
                 "年报ROE": metric(roe_latest, "%", source=latest_annual_income_label),
                 "总市值": metric(quote.get("market_cap_yi"), "亿", source=quote_label),
@@ -1590,8 +1803,14 @@ def build_scorecards(
     if latest_value(income_statement, net_profit_key) is None:
         net_profit_key = "净利润"
     net_profit_cagr = cagr(income_statement, net_profit_key)
-    revenue_growth_stability = positive_ratio(annual_values(income_statement, "营业收入_yoy", 4))
-    profit_growth_stability = positive_ratio(annual_values(income_statement, f"{net_profit_key}_yoy", 4))
+    revenue_long_cagr = cagr_span(income_statement, "营业收入", max_years=10)
+    net_profit_long_cagr = cagr_span(income_statement, net_profit_key, max_years=10)
+    revenue_yoy_values = annual_values(income_statement, "营业收入_yoy", 5)
+    profit_yoy_values = annual_values(income_statement, f"{net_profit_key}_yoy", 5)
+    revenue_growth_stability = positive_ratio(revenue_yoy_values[:4])
+    profit_growth_stability = positive_ratio(profit_yoy_values[:4])
+    revenue_trend_ok = growth_trend_ok(revenue_cagr, revenue_long_cagr, revenue_yoy_values)
+    profit_trend_ok = growth_trend_ok(net_profit_cagr, net_profit_long_cagr, profit_yoy_values)
     operating_cash_flow = latest_value(cash_flow, "经营活动产生的现金流量净额")
     latest_annual_income = latest_annual_record(income_statement)
     latest_annual_cash = latest_annual_record(cash_flow)
@@ -1660,12 +1879,17 @@ def build_scorecards(
         annual_debt_ratios[0] - annual_debt_ratios[-1] if len(annual_debt_ratios) >= 2 else None
     )
     annual_label = annual_period_label(income_statement)
+    long_growth_label = annual_span_label(income_statement, 10)
+    recent_growth_label = annual_span_label(income_statement, 3)
+    trend_growth_label = f"{recent_growth_label} vs {long_growth_label}"
     latest_income_label = str(income_statement[0].get("report_date", "")) if income_statement else ""
     latest_balance_label = str(balance_sheet[0].get("report_date", "")) if balance_sheet else ""
     latest_cash_label = str(cash_flow[0].get("report_date", "")) if cash_flow else ""
     latest_annual_income_label = latest_annual_label(income_statement)
     latest_annual_cash_label = latest_annual_label(cash_flow)
     quote_label = quote.get("as_of") or "行情缓存"
+    pe_history = pe_history_summary(extended.get("pe_history") or [], quote.get("pe_ttm"))
+    pe_history_percentile = pe_history.get("percentile")
     dividend_yield = None
     if extended.get("dividends") and quote.get("price"):
         cutoff = date.today() - timedelta(days=370)
@@ -1697,7 +1921,16 @@ def build_scorecards(
     )
     growth_available = sum(
         v is not None
-        for v in [revenue_cagr, net_profit_cagr, revenue_growth_stability, profit_growth_stability]
+        for v in [
+            revenue_long_cagr,
+            net_profit_long_cagr,
+            revenue_cagr,
+            net_profit_cagr,
+            revenue_trend_ok,
+            profit_trend_ok,
+            revenue_growth_stability,
+            profit_growth_stability,
+        ]
     )
     moat_available = sum(
         v is not None
@@ -1716,61 +1949,116 @@ def build_scorecards(
     )
     company_type_id = company_type["id"]
     pe_growth_ratio = None
+    pb_roe_ratio = None
     best_growth = max(value for value in [revenue_cagr or None, net_profit_cagr or None] if value is not None) if any(value is not None for value in [revenue_cagr, net_profit_cagr]) else None
     if quote.get("pe_ttm") and best_growth and best_growth > 0:
         pe_growth_ratio = quote["pe_ttm"] / (best_growth * 100)
-    dividend_required = thresholds["dividend_yield"] > 0
+    if quote.get("pb") is not None and annual_roe_latest and annual_roe_latest > 0:
+        pb_roe_ratio = quote["pb"] / annual_roe_latest
     resilience_checks = [
-        (f"资产负债率低于 {safe_round(thresholds['debt_good'])}%", None if debt_ratio is None else debt_ratio < thresholds["debt_good"]),
+        (f"资产负债率不高于 {safe_round(thresholds['debt_good'])}%", None if debt_ratio is None else debt_ratio < thresholds["debt_good"]),
         (f"年报负债率上升不超过 {safe_round(thresholds['debt_trend_max'])} 个百分点", None if annual_debt_ratio_change is None else annual_debt_ratio_change <= thresholds["debt_trend_max"]),
-        (f"流动比率高于 {safe_round(thresholds['current_ratio'])} 倍", None if current_ratio is None else current_ratio > thresholds["current_ratio"]),
-        (f"现金/负债高于 {safe_round(thresholds['cash_debt'])} 倍", None if cash_debt_ratio is None else cash_debt_ratio > thresholds["cash_debt"]),
-        (f"年报经营现金流/净利润高于 {safe_round(thresholds['cash_profit'])} 倍", None if cash_profit_ratio is None else cash_profit_ratio > thresholds["cash_profit"]),
+        (f"流动比率不低于 {safe_round(thresholds['current_ratio'])} 倍", None if current_ratio is None else current_ratio > thresholds["current_ratio"]),
+        (f"现金/负债不低于 {safe_round(thresholds['cash_debt'])} 倍", None if cash_debt_ratio is None else cash_debt_ratio > thresholds["cash_debt"]),
+        (f"年报经营现金流/净利润不低于 {safe_round(thresholds['cash_profit'])} 倍", None if cash_profit_ratio is None else cash_profit_ratio > thresholds["cash_profit"]),
     ]
+    recent_revenue_threshold = thresholds["revenue_cagr"] * 0.75
+    recent_profit_threshold = thresholds["profit_cagr"] * 0.75
     growth_checks = [
-        (f"营收 CAGR 高于 {safe_round(thresholds['revenue_cagr'] * 100)}%", None if revenue_cagr is None else revenue_cagr > thresholds["revenue_cagr"]),
-        (f"净利润 CAGR 高于 {safe_round(thresholds['profit_cagr'] * 100)}%", None if net_profit_cagr is None else net_profit_cagr > thresholds["profit_cagr"]),
-        ("近多年营收正增长占比不低于 75%", None if revenue_growth_stability is None else revenue_growth_stability >= 0.75),
-        ("近多年净利正增长占比不低于 75%", None if profit_growth_stability is None else profit_growth_stability >= 0.75),
+        (f"十年营收 CAGR 不低于 {safe_round(thresholds['revenue_cagr'] * 100)}%", None if revenue_long_cagr is None else revenue_long_cagr > thresholds["revenue_cagr"]),
+        (f"十年净利润 CAGR 不低于 {safe_round(thresholds['profit_cagr'] * 100)}%", None if net_profit_long_cagr is None else net_profit_long_cagr > thresholds["profit_cagr"]),
+        (f"近三年营收 CAGR 不低于 {safe_round(recent_revenue_threshold * 100)}%", None if revenue_cagr is None else revenue_cagr > recent_revenue_threshold),
+        (f"近三年净利润 CAGR 不低于 {safe_round(recent_profit_threshold * 100)}%", None if net_profit_cagr is None else net_profit_cagr > recent_profit_threshold),
+        ("营收增长趋势未明显恶化", revenue_trend_ok),
+        ("净利增长趋势未明显恶化", profit_trend_ok),
+        (f"近多年营收正增长占比不低于 {safe_round(thresholds['growth_stability'] * 100)}%", None if revenue_growth_stability is None else revenue_growth_stability >= thresholds["growth_stability"]),
+        (f"近多年净利正增长占比不低于 {safe_round(thresholds['growth_stability'] * 100)}%", None if profit_growth_stability is None else profit_growth_stability >= thresholds["growth_stability"]),
     ]
     moat_checks = [
-        (f"多年平均毛利率高于 {safe_round(thresholds['gross_margin'])}%", None if annual_gross_margin_avg is None else annual_gross_margin_avg > thresholds["gross_margin"]),
-        (f"多年平均净利率高于 {safe_round(thresholds['net_margin'])}%", None if annual_net_margin_avg is None else annual_net_margin_avg > thresholds["net_margin"]),
-        (f"最新年报 ROE 高于 {safe_round(thresholds['roe'])}%", None if annual_roe_latest is None else annual_roe_latest > thresholds["roe"]),
-        (f"多年现金利润比高于 {safe_round(thresholds['cash_profit'])} 倍", None if annual_cash_profit_avg is None else annual_cash_profit_avg > thresholds["cash_profit"]),
+        (f"多年平均毛利率不低于 {safe_round(thresholds['gross_margin'])}%", None if annual_gross_margin_avg is None else annual_gross_margin_avg > thresholds["gross_margin"]),
+        (f"多年平均净利率不低于 {safe_round(thresholds['net_margin'])}%", None if annual_net_margin_avg is None else annual_net_margin_avg > thresholds["net_margin"]),
+        (f"最新年报 ROE 不低于 {safe_round(thresholds['roe'])}%", None if annual_roe_latest is None else annual_roe_latest > thresholds["roe"]),
+        (f"多年现金利润比不低于 {safe_round(thresholds['cash_profit'])} 倍", None if annual_cash_profit_avg is None else annual_cash_profit_avg > thresholds["cash_profit"]),
     ]
     if company_type_id in ("manufacturing_growth", "software_light_asset"):
         valuation_checks = [
-            (f"PE 低于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
-            ("PE/增长比低于 2.5", None if pe_growth_ratio is None else pe_growth_ratio < 2.5),
-            (f"PB 低于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
+            (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
+            ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+            ("PE/增长比不高于 2.5", None if pe_growth_ratio is None else pe_growth_ratio < 2.5),
+            ("PB/ROE 不高于 0.5", None if pb_roe_ratio is None else pb_roe_ratio < 0.5),
+            ("盈利为正", None if quote.get("pe_ttm") is None else quote["pe_ttm"] > 0),
         ]
         valuation_method = "成长估值规则"
+    elif company_type_id == "healthcare":
+        valuation_checks = [
+            (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
+            ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+            ("PE/增长比不高于 3", None if pe_growth_ratio is None else pe_growth_ratio < 3),
+            ("PB/ROE 不高于 0.6", None if pb_roe_ratio is None else pb_roe_ratio < 0.6),
+        ]
+        valuation_method = "医药估值规则"
     elif company_type_id == "cyclical":
         valuation_checks = [
-            (f"PB 低于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
-            (f"PE 低于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
-            (f"股息率高于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+            (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
+            (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
+            ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+            (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
         ]
         valuation_method = "周期估值规则"
-    elif company_type_id in ("consumer_brand", "utility_dividend"):
+    elif company_type_id == "construction_infrastructure":
         valuation_checks = [
-            (f"PE 低于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
-            (f"PB 低于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
-            (f"股息率高于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+            (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
+            (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
+            ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+            (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
         ]
-        valuation_method = "品牌/分红估值规则"
+        valuation_method = "工程估值规则"
+    elif company_type_id in ("consumer_brand", "utility_dividend"):
+        if company_type_id == "utility_dividend":
+            valuation_checks = [
+                (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+                (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
+                ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+                (f"年报现金利润比不低于 {safe_round(thresholds['cash_profit'])} 倍", None if cash_profit_ratio is None else cash_profit_ratio > thresholds["cash_profit"]),
+            ]
+            valuation_method = "公用分红估值规则"
+        else:
+            valuation_checks = [
+                (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
+                ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+                ("PE/增长比不高于 3.5", None if pe_growth_ratio is None else pe_growth_ratio < 3.5),
+                (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+                ("PB/ROE 不高于 0.4", None if pb_roe_ratio is None else pb_roe_ratio < 0.4),
+            ]
+            valuation_method = "品牌估值规则"
     else:
         valuation_checks = [
-            (f"PE 低于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
-            (f"PB 低于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
-            (f"股息率高于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+            (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
+            ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+            (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
+            (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
         ]
         valuation_method = "通用估值规则"
-    if not dividend_required:
-        valuation_available = sum(
-            v is not None for v in [quote.get("pe_ttm"), quote.get("pb"), pe_growth_ratio if company_type_id in ("manufacturing_growth", "software_light_asset") else dividend_yield]
-        )
+    valuation_available = sum(passed is not None for _, passed in valuation_checks)
+    valuation_raw_score = score_or_pending(check_values(valuation_checks), valuation_available)
+    valuation_score_cap = None
+    valuation_redline_notes: list[str] = []
+    pe_ttm_value = to_float(quote.get("pe_ttm"))
+    if latest_annual_profit is not None and latest_annual_profit < 0:
+        valuation_score_cap = 2
+        valuation_redline_notes.append("估值红线：最新年报净利润为负，估值安全垫最高 2 分。")
+    elif pe_ttm_value is not None and pe_ttm_value <= 0:
+        if latest_annual_profit is not None and latest_annual_profit > 0:
+            valuation_score_cap = 3
+            valuation_redline_notes.append("估值红线：PE TTM 为负但最新年报盈利为正，估值安全垫最高 3 分。")
+        else:
+            valuation_score_cap = 2
+            valuation_redline_notes.append("估值红线：PE TTM 为负，盈利口径失效，估值安全垫最高 2 分。")
+    valuation_score = (
+        min(valuation_raw_score, valuation_score_cap)
+        if valuation_raw_score is not None and valuation_score_cap is not None
+        else valuation_raw_score
+    )
     risk_checks = [
         ("未来 120 天无解禁批次", None if lockup_unavailable else not upcoming_lockups),
         ("股东户数环比不高于 10%", None if latest_holder.get("change_ratio") is None else float(latest_holder.get("change_ratio") or 0) <= 10),
@@ -1804,19 +2092,23 @@ def build_scorecards(
             "name": "增长能力",
             "method": "类型化规则评分",
             "score": score_or_pending(check_values(growth_checks), growth_available),
-            "confidence": confidence_from_data(growth_available, 4),
+            "confidence": confidence_from_data(growth_available, 8),
             "metrics": {
-                "营收CAGR": metric(revenue_cagr * 100 if revenue_cagr is not None else None, "%", source=annual_label),
-                "净利润CAGR": metric(net_profit_cagr * 100 if net_profit_cagr is not None else None, "%", source=annual_label),
+                "十年营收CAGR": metric(revenue_long_cagr * 100 if revenue_long_cagr is not None else None, "%", source=long_growth_label),
+                "十年净利润CAGR": metric(net_profit_long_cagr * 100 if net_profit_long_cagr is not None else None, "%", source=long_growth_label),
+                "近三年营收CAGR": metric(revenue_cagr * 100 if revenue_cagr is not None else None, "%", source=recent_growth_label),
+                "近三年净利润CAGR": metric(net_profit_cagr * 100 if net_profit_cagr is not None else None, "%", source=recent_growth_label),
+                "营收趋势差": metric(trend_gap(revenue_cagr, revenue_long_cagr), "百分点", source=trend_growth_label),
+                "净利趋势差": metric(trend_gap(net_profit_cagr, net_profit_long_cagr), "百分点", source=trend_growth_label),
                 "营收正增长年占比": metric(revenue_growth_stability * 100 if revenue_growth_stability is not None else None, "%", source=annual_label),
                 "净利正增长年占比": metric(profit_growth_stability * 100 if profit_growth_stability is not None else None, "%", source=annual_label),
             },
             "evidence": [
-                f"公司类型：{company_type['name']}，使用最近多年年报 CAGR 和正增长稳定性。",
+                f"公司类型：{company_type['name']}，同时看长期增长、近三年增长、趋势和稳定性。",
                 f"营收 CAGR 阈值为 {safe_round(thresholds['revenue_cagr'] * 100)}%。",
             ]
             + check_notes(growth_checks),
-            "review_required": revenue_cagr is None,
+            "review_required": revenue_long_cagr is None and revenue_cagr is None,
         },
         {
             "id": "moat_proxy",
@@ -1842,21 +2134,29 @@ def build_scorecards(
             "id": "valuation_safety",
             "name": "估值安全垫",
             "method": valuation_method,
-            "score": score_or_pending(check_values(valuation_checks), valuation_available),
-            "confidence": confidence_from_data(valuation_available, 3),
+            "score": valuation_score,
+            "confidence": confidence_from_data(valuation_available, len(valuation_checks)),
             "metrics": {
                 "PE TTM": metric(quote.get("pe_ttm"), "倍", source=quote_label),
+                "PE历史分位": metric(pe_history_percentile, "%", source=pe_history.get("label", "")),
+                "最新年报净利润": metric(
+                    latest_annual_profit / 100000000 if latest_annual_profit is not None else None,
+                    "亿",
+                    source=latest_annual_income_label,
+                ),
                 "PB": metric(quote.get("pb"), "倍", source=quote_label),
                 "股息率估算": metric(dividend_yield, "%", source="近12个月分红/现价"),
                 "PE/增长比": metric(pe_growth_ratio, "倍", source=annual_label),
+                "PB/ROE": metric(pb_roe_ratio, "倍", source=latest_annual_income_label),
                 "总市值": metric(quote.get("market_cap_yi"), "亿", source=quote_label),
             },
             "evidence": [
                 f"公司类型：{company_type['name']}，PE 阈值为 {safe_round(thresholds['pe_max'])} 倍。",
                 "只使用估值和分红指标，不参与财报质量判断。",
             ]
+            + valuation_redline_notes
             + check_notes(valuation_checks),
-            "review_required": dividend_yield is None,
+            "review_required": dividend_yield is None or valuation_score_cap is not None,
         },
         {
             "id": "risk",
@@ -1964,6 +2264,7 @@ class ResearchBundle:
             "conclusion": display_conclusion,
             "readiness": readiness,
             "latest_financials": latest_financials(self.income_statement, self.balance_sheet, self.cash_flow),
+            "valuation_history": pe_history_summary(extended.get("pe_history") or [], self.quote.get("pe_ttm")),
             "data_dates": data_dates(
                 self.quote,
                 self.income_statement,
@@ -2025,6 +2326,7 @@ def data_dates(
     dividends = extended.get("dividends") or []
     holders = extended.get("holders") or []
     lockup = extended.get("lockup") or {}
+    pe_history = extended.get("pe_history") or []
     return {
         "quote_as_of": quote.get("as_of"),
         "income_statement": income_statement[0].get("report_date") if income_statement else None,
@@ -2035,6 +2337,7 @@ def data_dates(
         "latest_dividend": dividends[0].get("date") if dividends else None,
         "latest_holder": holders[0].get("date") if holders else None,
         "latest_lockup": (lockup.get("history") or [{}])[0].get("date") if lockup.get("history") else None,
+        "latest_pe_history": pe_history[0].get("date") if pe_history else None,
     }
 
 
@@ -2050,11 +2353,11 @@ def research_conclusion(score: float | None, scored_modules: int) -> str:
     return "谨慎，需人工复核"
 
 
-def build_research(code: str) -> dict[str, Any]:
+def build_research(code: str, *, schedule_updates: bool = True) -> dict[str, Any]:
     normalized = normalize_code(code)
     register_watch_code(normalized)
     refresh_needed = needs_refresh(normalized)
-    refresh_scheduled = schedule_refresh(normalized) if refresh_needed else False
+    refresh_scheduled = schedule_refresh(normalized) if schedule_updates and refresh_needed else False
     results = cache_snapshot(normalized)
     result_map = {item["name"]: item for item in results}
     quote = result_map["quote"]["data"] if result_map["quote"]["ok"] else {"code": normalized, "name": normalized}
@@ -2064,7 +2367,7 @@ def build_research(code: str) -> dict[str, Any]:
 
     extended_results = [
         result_map[name]
-        for name in ("company", "concepts", "reports", "dividends", "holders", "lockup", "announcements")
+        for name in ("pe_history", "company", "concepts", "reports", "dividends", "holders", "lockup", "announcements")
     ]
     extended_results = [result_map[name] for name in ("quote", "income_statement", "balance_sheet", "cash_flow")] + extended_results
 
@@ -2080,10 +2383,179 @@ def build_research(code: str) -> dict[str, Any]:
         "needed": refresh_needed,
         "scheduled": refresh_scheduled,
         "queue_size": REFRESH_QUEUE.qsize(),
-        "message": "后台更新中，当前展示缓存数据" if refresh_needed else "缓存有效",
+        "message": "后台更新中，当前展示缓存数据" if refresh_scheduled else "缓存有效",
     }
     return payload
 
 
 def build_valuation(code: str) -> dict[str, Any]:
     return build_research(code)
+
+
+def build_calibration_diagnostics(research: dict[str, Any]) -> dict[str, Any]:
+    score_cards = [card for card in research.get("scores", []) if card.get("id") != "ai_subjective"]
+    numeric_cards = [card for card in score_cards if isinstance(card.get("score"), int)]
+    low_cards = [card for card in numeric_cards if int(card.get("score") or 0) <= 2]
+    pending_cards = [card for card in score_cards if card.get("score") is None]
+    review_cards = [
+        card
+        for card in score_cards
+        if card.get("review_required") and card not in low_cards and card not in pending_cards
+    ]
+
+    def module_label(card: dict[str, Any]) -> str:
+        return f"{card.get('name', '-')}{card.get('score') if card.get('score') is not None else '待评'}"
+
+    def first_action_note(card: dict[str, Any]) -> str | None:
+        for item in card.get("evidence") or []:
+            if item.startswith(("未达标", "待取数")):
+                return item
+        return None
+
+    issues: list[str] = []
+    readiness = research.get("readiness") or {}
+    missing = readiness.get("core_missing_labels") or []
+    if missing:
+        issues.append(f"核心数据缺口：{'、'.join(missing[:3])}")
+    if low_cards:
+        issues.append(f"低分模块：{'、'.join(module_label(card) for card in low_cards[:3])}")
+    for card in low_cards[:2]:
+        note = first_action_note(card)
+        if note:
+            issues.append(f"{card.get('name', '-')}: {note}")
+    for card in score_cards:
+        for item in card.get("evidence") or []:
+            if item.startswith("估值红线"):
+                issues.append(f"{card.get('name', '-')}: {item}")
+                break
+    if pending_cards:
+        issues.append(f"待评模块：{'、'.join(card.get('name', '-') for card in pending_cards[:3])}")
+    if not issues:
+        issues.append("核心财务规则暂无明显异常")
+
+    company_type = research.get("company_type") or {}
+    strengths = sorted(numeric_cards, key=lambda card: int(card.get("score") or 0), reverse=True)[:2]
+    spread = None
+    if numeric_cards:
+        scores = [int(card.get("score") or 0) for card in numeric_cards]
+        spread = max(scores) - min(scores)
+
+    return {
+        "issues": issues[:4],
+        "strengths": [module_label(card) for card in strengths],
+        "low_modules": [card.get("id") for card in low_cards],
+        "pending_modules": [card.get("id") for card in pending_cards],
+        "review_modules": [card.get("id") for card in review_cards],
+        "score_spread": spread,
+        "type_rationale": company_type.get("rationale", ""),
+    }
+
+
+def build_backtest() -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for code in BACKTEST_SAMPLE_CODES:
+        sample_group = BACKTEST_SAMPLE_GROUP_BY_CODE.get(code, "未分组")
+        try:
+            research = build_research(code, schedule_updates=False)
+            if needs_refresh(code):
+                schedule_refresh(code)
+            score_map = {
+                card["id"]: card.get("score")
+                for card in research.get("scores", [])
+                if card.get("id") != "ai_subjective"
+            }
+            rows.append(
+                {
+                    "code": code,
+                    "name": research.get("quote", {}).get("name") or code,
+                    "sample_group": sample_group,
+                    "company_type": research.get("company_type", {}).get("name", ""),
+                    "type_rationale": research.get("company_type", {}).get("rationale", ""),
+                    "total_score": research.get("total_score"),
+                    "raw_total_score": research.get("raw_total_score"),
+                    "conclusion": research.get("conclusion", ""),
+                    "readiness": research.get("readiness", {}),
+                    "scores": score_map,
+                    "valuation_method": next(
+                        (card.get("method") for card in research.get("scores", []) if card.get("id") == "valuation_safety"),
+                        "",
+                    ),
+                    "diagnostics": build_calibration_diagnostics(research),
+                }
+            )
+        except Exception as exc:
+            rows.append(
+                {
+                    "code": code,
+                    "name": code,
+                    "sample_group": sample_group,
+                    "company_type": "",
+                    "type_rationale": "",
+                    "total_score": None,
+                    "raw_total_score": None,
+                    "conclusion": f"回测失败：{exc}",
+                    "readiness": {"core_ready": False},
+                    "scores": {},
+                    "valuation_method": "",
+                    "diagnostics": {"issues": [f"回测失败：{exc}"], "strengths": [], "low_modules": [], "pending_modules": []},
+                }
+            )
+    scored = [row for row in rows if isinstance(row.get("total_score"), (int, float))]
+    low_module_counts: dict[str, int] = {}
+    for row in rows:
+        for module_id in (row.get("diagnostics") or {}).get("low_modules", []):
+            low_module_counts[module_id] = low_module_counts.get(module_id, 0) + 1
+    missing_source_counts: dict[str, int] = {}
+    complete_count = 0
+    for row in rows:
+        readiness = row.get("readiness") or {}
+        if readiness.get("core_ready"):
+            complete_count += 1
+        for label in readiness.get("core_missing_labels") or []:
+            missing_source_counts[label] = missing_source_counts.get(label, 0) + 1
+    group_summary: dict[str, dict[str, Any]] = {}
+    for group in BACKTEST_SAMPLE_GROUPS:
+        group_rows = [row for row in rows if row.get("sample_group") == group]
+        group_scored = [row for row in group_rows if isinstance(row.get("total_score"), (int, float))]
+        group_low_module_counts: dict[str, int] = {}
+        for row in group_rows:
+            for module_id in (row.get("diagnostics") or {}).get("low_modules", []):
+                group_low_module_counts[module_id] = group_low_module_counts.get(module_id, 0) + 1
+        group_summary[group] = {
+            "total": len(group_rows),
+            "scored": len(group_scored),
+            "complete": sum(1 for row in group_rows if (row.get("readiness") or {}).get("core_ready")),
+            "completion_percent": safe_round(
+                sum(1 for row in group_rows if (row.get("readiness") or {}).get("core_ready")) / len(group_rows) * 100
+                if group_rows
+                else 0,
+                0,
+            ),
+            "avg_score": safe_round(sum(float(row["total_score"]) for row in group_scored) / len(group_scored), 2)
+            if group_scored
+            else None,
+            "high_count": sum(1 for row in group_scored if float(row["total_score"]) >= 4.2),
+            "watch_count": sum(1 for row in group_scored if 3.4 <= float(row["total_score"]) < 4.2),
+            "low_count": sum(1 for row in group_scored if float(row["total_score"]) < 3.4),
+            "low_module_counts": group_low_module_counts,
+        }
+    return {
+        "samples": rows,
+        "summary": {
+            "total": len(rows),
+            "scored": len(scored),
+            "avg_score": safe_round(sum(float(row["total_score"]) for row in scored) / len(scored), 2) if scored else None,
+            "high_count": sum(1 for row in scored if float(row["total_score"]) >= 4.2),
+            "watch_count": sum(1 for row in scored if 3.4 <= float(row["total_score"]) < 4.2),
+            "low_count": sum(1 for row in scored if float(row["total_score"]) < 3.4),
+            "low_module_counts": low_module_counts,
+            "group_summary": group_summary,
+            "readiness": {
+                "complete": complete_count,
+                "building": len(rows) - complete_count,
+                "completion_percent": safe_round(complete_count / len(rows) * 100 if rows else 0, 0),
+                "missing_source_counts": missing_source_counts,
+                "queue_size": REFRESH_QUEUE.qsize(),
+            },
+        },
+    }

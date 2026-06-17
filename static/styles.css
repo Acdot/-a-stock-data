@@ -82,6 +82,33 @@ span {
   gap: 8px;
 }
 
+.top-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+
+.nav-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0 14px;
+  color: var(--accent-dark);
+  font-size: 14px;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.nav-link:hover {
+  border-color: var(--accent);
+  background: #eef6f5;
+}
+
 input,
 button {
   height: 40px;
@@ -378,6 +405,66 @@ dd {
   color: var(--muted);
 }
 
+.calibration-list,
+.progress-panel {
+  display: grid;
+  gap: 10px;
+}
+
+.calibration-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 10px;
+}
+
+.calibration-row strong,
+.calibration-row span,
+.calibration-row em {
+  display: block;
+}
+
+.calibration-row span,
+.calibration-row em {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-style: normal;
+}
+
+.calibration-row b {
+  min-width: 46px;
+  color: var(--accent-dark);
+  text-align: right;
+}
+
+.progress-meter {
+  height: 8px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #edf1f5;
+}
+
+.progress-meter span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+}
+
+.missing-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.missing-list span {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 5px 9px;
+  font-size: 12px;
+}
+
 .table-wrap {
   overflow-x: auto;
 }
@@ -398,6 +485,14 @@ td {
 th:first-child,
 td:first-child {
   text-align: left;
+}
+
+.diagnostic-cell {
+  min-width: 280px;
+  max-width: 420px;
+  text-align: left;
+  white-space: normal;
+  line-height: 1.5;
 }
 
 th {
@@ -425,6 +520,11 @@ th {
 
   .search {
     width: 100%;
+  }
+
+  .top-actions {
+    align-items: stretch;
+    flex-direction: column;
   }
 
   input {

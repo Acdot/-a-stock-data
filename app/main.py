@@ -6,7 +6,14 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.data_sources import build_research, build_valuation, normalize_code, schedule_refresh, start_background_updater
+from app.data_sources import (
+    build_backtest,
+    build_research,
+    build_valuation,
+    normalize_code,
+    schedule_refresh,
+    start_background_updater,
+)
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -24,6 +31,11 @@ def startup() -> None:
 @app.get("/")
 def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
+
+
+@app.get("/calibration")
+def calibration() -> FileResponse:
+    return FileResponse(STATIC_DIR / "calibration.html")
 
 
 @app.get("/api/health")
@@ -51,6 +63,14 @@ def research(code: str) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"数据源请求失败：{exc}") from exc
+
+
+@app.get("/api/backtest")
+def backtest() -> dict:
+    try:
+        return build_backtest()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"回测失败：{exc}") from exc
 
 
 @app.post("/api/refresh/{code}")

@@ -2,6 +2,7 @@ const form = document.querySelector("#search-form");
 const codeInput = document.querySelector("#stock-code");
 const statusBox = document.querySelector("#status");
 const resultBox = document.querySelector("#result");
+let backtestRefreshTimer = null;
 
 const el = {
   dateLine: document.querySelector("#date-line"),
@@ -13,6 +14,11 @@ const el = {
   totalScore: document.querySelector("#total-score"),
   conclusion: document.querySelector("#conclusion"),
   scoreGrid: document.querySelector("#score-grid"),
+  backtestSummary: document.querySelector("#backtest-summary"),
+  groupCalibration: document.querySelector("#group-calibration"),
+  buildProgressSummary: document.querySelector("#build-progress-summary"),
+  buildProgress: document.querySelector("#build-progress"),
+  backtestTable: document.querySelector("#backtest-table"),
   financialDate: document.querySelector("#financial-date"),
   financialList: document.querySelector("#financial-list"),
   valuationList: document.querySelector("#valuation-list"),
@@ -89,7 +95,7 @@ function renderScoreCards(scores) {
       const score = card.score ?? "待评";
       const evidenceItems = card.evidence || [];
       const resultEvidence = evidenceItems.filter(
-        (item) => item.startsWith("扣分项") || item.startsWith("待取数") || item.startsWith("核心条件")
+        (item) => item.startsWith("未达标") || item.startsWith("待取数") || item.startsWith("核心条件")
       );
       const contextEvidence = evidenceItems.filter((item) => !resultEvidence.includes(item));
       const visibleEvidence = [...contextEvidence.slice(0, 1), ...resultEvidence.slice(0, 2)];
@@ -126,6 +132,142 @@ function renderList(target, items, renderer, emptyText) {
   target.innerHTML = items && items.length ? items.slice(0, 6).map(renderer).join("") : empty(emptyText);
 }
 
+function moduleScore(row, id) {
+  const value = row.scores ? row.scores[id] : null;
+  return value === null || value === undefined ? "-" : value;
+}
+
+function diagnosticText(row) {
+  const issues = row.diagnostics?.issues || [];
+  if (!issues.length) return "-";
+  const visible = issues.slice(0, 2);
+  const redline = issues.find((item) => item.includes("估值红线"));
+  if (redline && !visible.includes(redline)) visible[1] = redline;
+  return visible.join("；");
+}
+
+function diagnosticTitle(row) {
+  const issues = row.diagnostics?.issues || [];
+  return issues.length ? issues.join("；").replaceAll('"', "&quot;") : "";
+}
+
+const moduleNames = {
+  financial_resilience: "抗压",
+  growth: "增长",
+  moat_proxy: "质量",
+  valuation_safety: "估值",
+  risk: "风险",
+};
+
+function lowModuleText(counts) {
+  const entries = Object.entries(counts || {}).sort((a, b) => b[1] - a[1]);
+  if (!entries.length) return "暂无集中低分模块";
+  return entries
+    .slice(0, 3)
+    .map(([id, count]) => `${moduleNames[id] || id} ${count}`)
+    .join(" · ");
+}
+
+function renderGroupCalibration(summary) {
+  const groups = Object.entries(summary.group_summary || {});
+  if (!el.groupCalibration) return;
+  el.groupCalibration.innerHTML = groups.length
+    ? groups
+        .map(([name, item]) => {
+          const completion = item.completion_percent ?? 0;
+          return `
+            <div class="calibration-row">
+              <div>
+                <strong>${name}</strong>
+                <span>完成 ${item.complete || 0}/${item.total || 0} · 均分 ${n(item.avg_score, 2)} · 高 ${item.high_count || 0} · 低 ${item.low_count || 0}</span>
+                <em>${lowModuleText(item.low_module_counts)}</em>
+              </div>
+              <b>${n(completion, 0)}%</b>
+            </div>
+          `;
+        })
+        .join("")
+    : empty("暂无样本组数据");
+}
+
+function renderBuildProgress(summary) {
+  if (!el.buildProgress || !el.buildProgressSummary) return;
+  const readiness = summary.readiness || {};
+  const missing = Object.entries(readiness.missing_source_counts || {}).sort((a, b) => b[1] - a[1]);
+  el.buildProgressSummary.textContent = `完成 ${readiness.complete || 0}/${summary.total || 0}`;
+  el.buildProgress.innerHTML = `
+    <div class="progress-meter">
+      <span style="width: ${Math.max(0, Math.min(100, readiness.completion_percent || 0))}%"></span>
+    </div>
+    <dl class="kv">
+      ${rows([
+        ["建档完成", `${readiness.complete || 0} 只`],
+        ["建档中", `${readiness.building || 0} 只`],
+        ["后台队列", `${readiness.queue_size || 0} 只`],
+        ["完成度", `${n(readiness.completion_percent, 0)}%`],
+      ])}
+    </dl>
+    <div class="missing-list">
+      ${
+        missing.length
+          ? missing.slice(0, 5).map(([name, count]) => `<span>${name} ${count}</span>`).join("")
+          : "<span>核心数据已齐</span>"
+      }
+    </div>
+  `;
+}
+
+function renderBacktest(data) {
+  const summary = data.summary || {};
+  const groupCount = summary.group_summary ? Object.keys(summary.group_summary).length : 0;
+  if (!el.backtestSummary || !el.backtestTable) return;
+  el.backtestSummary.textContent = summary.total
+    ? `已评分 ${summary.scored}/${summary.total} · 样本组 ${groupCount} · 平均 ${n(summary.avg_score, 2)} · 高分 ${summary.high_count || 0} · 低分 ${summary.low_count || 0}`
+    : "";
+  renderGroupCalibration(summary);
+  renderBuildProgress(summary);
+  el.backtestTable.innerHTML = (data.samples || [])
+    .map(
+      (row) => `
+        <tr>
+          <td>${row.code}</td>
+          <td>${row.name || "-"}</td>
+          <td>${row.company_type || "-"}</td>
+          <td>${row.sample_group || "-"}</td>
+          <td><strong>${row.total_score ?? "-"}</strong></td>
+          <td>${moduleScore(row, "financial_resilience")}</td>
+          <td>${moduleScore(row, "growth")}</td>
+          <td>${moduleScore(row, "moat_proxy")}</td>
+          <td>${moduleScore(row, "valuation_safety")}</td>
+          <td>${moduleScore(row, "risk")}</td>
+          <td class="diagnostic-cell" title="${diagnosticTitle(row)}">${diagnosticText(row)}</td>
+          <td>${row.conclusion || "-"}</td>
+        </tr>
+      `
+    )
+    .join("");
+}
+
+function scheduleBacktestRefresh(data) {
+  const readiness = data.summary?.readiness || {};
+  const shouldRefresh = (readiness.building || 0) > 0 || (readiness.queue_size || 0) > 0;
+  if (backtestRefreshTimer) window.clearTimeout(backtestRefreshTimer);
+  if (!shouldRefresh) return;
+  backtestRefreshTimer = window.setTimeout(() => {
+    loadBacktest().catch((error) => {
+      if (el.backtestSummary) el.backtestSummary.textContent = error.message;
+    });
+  }, 15000);
+}
+
+async function loadBacktest() {
+  const response = await fetch("/api/backtest");
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || "回测失败");
+  renderBacktest(data);
+  scheduleBacktestRefresh(data);
+}
+
 function sentimentLabel(sentiment) {
   if (sentiment === "risk") return "风险";
   if (sentiment === "positive") return "正向";
@@ -137,6 +279,7 @@ function render(data) {
   const company = data.company || {};
   const companyType = data.company_type || {};
   const dates = data.data_dates || {};
+  const valuationHistory = data.valuation_history || {};
   const financials = data.latest_financials || {};
   const external = data.external || {};
   const qualitative = data.qualitative_evidence || { items: [] };
@@ -180,6 +323,7 @@ function render(data) {
 
   el.valuationList.innerHTML = rows([
     ["PE TTM", n(quote.pe_ttm)],
+    ["PE历史分位", valuationHistory.percentile === null || valuationHistory.percentile === undefined ? "-" : `${n(valuationHistory.percentile, 1)}%`],
     ["静态 PE", n(quote.pe_static)],
     ["PB", n(quote.pb)],
     ["总市值", `${n(quote.market_cap_yi)} 亿`],
@@ -309,3 +453,8 @@ form.addEventListener("submit", async (event) => {
 });
 
 loadResearch(codeInput.value).catch((error) => showStatus(error.message));
+if (el.backtestSummary && el.backtestTable) {
+  loadBacktest().catch((error) => {
+    if (el.backtestSummary) el.backtestSummary.textContent = error.message;
+  });
+}
