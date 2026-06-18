@@ -632,12 +632,22 @@ dd {
   background: #f8fbfa;
 }
 
+.document-panel {
+  margin-top: 14px;
+}
+
+.document-panel button:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
 .ai-toolbar .panel-head {
   align-items: center;
   margin-bottom: 10px;
 }
 
-.ai-toolbar .panel-head div span {
+.ai-toolbar .panel-head div span,
+.document-panel .panel-head div span {
   display: block;
   margin-top: 5px;
   font-size: 13px;

@@ -20,6 +20,9 @@ const el = {
   aiExplainButton: document.querySelector("#ai-explain-button"),
   aiExplainMeta: document.querySelector("#ai-explain-meta"),
   aiExplainContent: document.querySelector("#ai-explain-content"),
+  documentButton: document.querySelector("#document-button"),
+  documentMeta: document.querySelector("#document-meta"),
+  documentList: document.querySelector("#document-list"),
   backtestSummary: document.querySelector("#backtest-summary"),
   groupCalibration: document.querySelector("#group-calibration"),
   buildProgressSummary: document.querySelector("#build-progress-summary"),
@@ -251,6 +254,48 @@ async function generateAiExplanation() {
   }
 }
 
+function renderDocuments(data) {
+  if (!el.documentMeta || !el.documentList) return;
+  const summary = data.summary || {};
+  const docs = data.documents || [];
+  el.documentMeta.textContent = `${data.cached ? "缓存" : "新提取"} · 原文 ${summary.text_ready || 0}/${summary.total || 0} · 年报 ${summary.annual_reports || 0} · 研报 ${summary.research_reports || 0}${data.as_of ? ` · ${data.as_of}` : ""}`;
+  el.documentList.innerHTML = docs.length
+    ? docs
+        .map((doc) => {
+          const status = doc.ok ? `已提取 ${n(doc.text_length, 0)} 字` : doc.downloaded ? "下载成功，文本提取失败" : "下载失败";
+          const kind = doc.kind === "annual_report" ? "年报" : "研报";
+          const meta = `${kind} · ${doc.date || "-"} · ${doc.source || "-"} · ${status}`;
+          const body = `
+            <strong>${escapeHtml(doc.title || "-")}</strong>
+            <span>${escapeHtml(meta)}</span>
+          `;
+          return doc.pdf_url
+            ? `<a class="list-item" href="${escapeHtml(doc.pdf_url)}" target="_blank" rel="noreferrer">${body}</a>`
+            : `<div class="list-item">${body}</div>`;
+        })
+        .join("")
+    : empty("暂无可用原文材料");
+}
+
+async function loadDocuments() {
+  if (!currentCode || !el.documentButton) return;
+  el.documentButton.disabled = true;
+  el.documentButton.textContent = "准备中";
+  if (el.documentMeta) el.documentMeta.textContent = "正在下载并提取年报/研报原文";
+  try {
+    const response = await fetch(`/api/documents/${currentCode}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "原文材料准备失败");
+    renderDocuments(data);
+  } catch (error) {
+    if (el.documentMeta) el.documentMeta.textContent = "原文材料准备失败";
+    if (el.documentList) el.documentList.innerHTML = `<p class="empty">${escapeHtml(error.message)}</p>`;
+  } finally {
+    el.documentButton.disabled = false;
+    el.documentButton.textContent = "准备原文材料";
+  }
+}
+
 function moduleScore(row, id) {
   const value = row.scores ? row.scores[id] : null;
   return value === null || value === undefined ? "-" : value;
@@ -440,6 +485,8 @@ function render(data) {
   renderScoreCards(data.scores || []);
   if (el.aiExplainMeta) el.aiExplainMeta.textContent = "生成后嵌入每个评分模块，不修改分数";
   if (el.aiExplainContent) el.aiExplainContent.innerHTML = `<p class="empty">尚未生成 AI 解读。点击后会把解释合并到各评分卡中。</p>`;
+  if (el.documentMeta) el.documentMeta.textContent = "年报和研报原文按需下载，不参与当前规则分";
+  if (el.documentList) el.documentList.innerHTML = `<p class="empty">尚未准备。点击后会下载最新年报和近期研报，并提取正文。</p>`;
   el.financialDate.textContent = dates.income_statement ? `报告期 ${dates.income_statement}` : "";
 
   el.financialList.innerHTML = rows([
@@ -584,6 +631,12 @@ form.addEventListener("submit", async (event) => {
 if (el.aiExplainButton) {
   el.aiExplainButton.addEventListener("click", () => {
     generateAiExplanation();
+  });
+}
+
+if (el.documentButton) {
+  el.documentButton.addEventListener("click", () => {
+    loadDocuments();
   });
 }
 

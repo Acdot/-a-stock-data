@@ -37,6 +37,7 @@ CACHE_TTL_SECONDS = {
     "company": 86400,
     "concepts": 86400,
     "reports": 21600,
+    "document_texts": 604800,
     "dividends": 86400,
     "holders": 86400,
     "lockup": 21600,
@@ -52,6 +53,7 @@ CACHE_LABELS = {
     "company": "公司资料",
     "concepts": "概念板块",
     "reports": "研报",
+    "document_texts": "年报/研报原文",
     "dividends": "分红",
     "holders": "股东户数",
     "lockup": "解禁",
@@ -89,6 +91,7 @@ CACHE_ITEM_VERSIONS = {
     "balance_sheet": 4,
     "cash_flow": 4,
     "ai_explanation": 1,
+    "document_texts": 1,
 }
 
 
@@ -673,6 +676,8 @@ def eastmoney_reports(code: str, page_size: int = 20) -> list[dict[str, Any]]:
             "title": row.get("title", ""),
             "publish_date": (row.get("publishDate") or "")[:10],
             "org": row.get("orgSName", ""),
+            "info_code": row.get("infoCode", ""),
+            "pdf_url": f"https://pdf.dfcfw.com/pdf/H3_{row.get('infoCode')}_1.pdf" if row.get("infoCode") else "",
             "rating": row.get("emRatingName", ""),
             "industry": row.get("indvInduName", ""),
             "eps_this_year": to_float(row.get("predictThisYearEps")),
@@ -851,10 +856,224 @@ def cninfo_announcements(code: str, page_size: int = 8) -> list[dict[str, Any]]:
             "title": item.get("announcementTitle", ""),
             "type": item.get("announcementTypeName", ""),
             "date": cninfo_ts_to_date(item.get("announcementTime")),
+            "announcement_id": item.get("announcementId", ""),
+            "adjunct_url": item.get("adjunctUrl", ""),
+            "pdf_url": f"https://static.cninfo.com.cn/{item.get('adjunctUrl')}" if item.get("adjunctUrl") else "",
+            "adjunct_size": item.get("adjunctSize"),
             "url": f"https://www.cninfo.com.cn/new/disclosure/detail?annoId={item.get('announcementId', '')}",
         }
         for item in response.get("announcements", []) or []
     ]
+
+
+def cninfo_annual_reports(code: str, page_size: int = 3) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    is_sh = normalized.startswith(("6", "9"))
+    payload = urllib.parse.urlencode(
+        {
+            "stock": f"{normalized},{cninfo_orgid(normalized)}",
+            "tabName": "fulltext",
+            "pageSize": str(page_size),
+            "pageNum": "1",
+            "column": "sse" if is_sh else "szse",
+            "category": "category_ndbg_szsh;",
+            "plate": "sh" if is_sh else "sz",
+            "seDate": "",
+            "searchkey": "",
+            "secid": "",
+            "sortName": "",
+            "sortType": "",
+            "isHLtitle": "true",
+        }
+    ).encode("utf-8")
+    response = urlopen_json(
+        "https://www.cninfo.com.cn/new/hisAnnouncement/query",
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": "https://www.cninfo.com.cn/new/disclosure",
+            "Origin": "https://www.cninfo.com.cn",
+        },
+        data=payload,
+        retries=2,
+        timeout=15,
+    )
+    reports: list[dict[str, Any]] = []
+    for item in response.get("announcements", []) or []:
+        title = item.get("announcementTitle", "")
+        if "英文" in title or "摘要" in title:
+            continue
+        adjunct_url = item.get("adjunctUrl", "")
+        reports.append(
+            {
+                "title": title,
+                "type": item.get("announcementTypeName", "") or "年度报告",
+                "date": cninfo_ts_to_date(item.get("announcementTime")),
+                "announcement_id": item.get("announcementId", ""),
+                "adjunct_url": adjunct_url,
+                "pdf_url": f"https://static.cninfo.com.cn/{adjunct_url}" if adjunct_url else "",
+                "adjunct_size": item.get("adjunctSize"),
+                "url": f"https://www.cninfo.com.cn/new/disclosure/detail?annoId={item.get('announcementId', '')}",
+            }
+        )
+    return reports[:page_size]
+
+
+def document_cache_dir(code: str) -> Path:
+    return CACHE_DIR / normalize_code(code) / "documents"
+
+
+def safe_document_filename(value: str, fallback: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|\s]+', "_", value).strip("_")
+    return (cleaned or fallback)[:120]
+
+
+def download_pdf_document(code: str, *, source: str, doc_id: str, url: str, title: str) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    filename = f"{source}_{safe_document_filename(doc_id or title, source)}.pdf"
+    path = document_cache_dir(normalized) / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists() or path.stat().st_size < 1024:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": UA,
+                "Referer": "https://data.eastmoney.com/" if source == "research" else "https://www.cninfo.com.cn/",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=60) as response:
+            content_type = response.headers.get("Content-Type", "")
+            data = response.read()
+        if not data.startswith(b"%PDF") and "pdf" not in content_type.lower():
+            raise RuntimeError(f"PDF 下载失败：{title}")
+        path.write_bytes(data)
+    return {
+        "path": str(path),
+        "size": path.stat().st_size,
+    }
+
+
+def extract_pdf_text(path: str, *, max_pages: int = 20, max_chars: int = 60000) -> dict[str, Any]:
+    try:
+        from pypdf import PdfReader
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": f"缺少 PDF 文本提取库 pypdf：{exc}",
+            "page_count": None,
+            "pages_extracted": 0,
+            "text": "",
+            "text_length": 0,
+        }
+    try:
+        reader = PdfReader(path)
+        page_count = len(reader.pages)
+        texts: list[str] = []
+        for page in reader.pages[:max_pages]:
+            if sum(len(text) for text in texts) >= max_chars:
+                break
+            text = page.extract_text() or ""
+            if text.strip():
+                texts.append(text.strip())
+        combined = "\n\n".join(texts)
+        if len(combined) > max_chars:
+            combined = combined[:max_chars]
+        return {
+            "ok": bool(combined.strip()),
+            "error": None if combined.strip() else "PDF 未提取到有效文本，可能是扫描版或加密版",
+            "page_count": page_count,
+            "pages_extracted": min(page_count, max_pages),
+            "text": combined,
+            "text_length": len(combined),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "page_count": None,
+            "pages_extracted": 0,
+            "text": "",
+            "text_length": 0,
+        }
+
+
+def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    cached = read_cache(normalized, "document_texts", allow_stale=False)
+    if cached is not None and not force:
+        data = cached.get("data") or {}
+        return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
+
+    annual_reports = cninfo_annual_reports(normalized, 2)
+    research_reports = eastmoney_reports(normalized, 3)
+    documents: list[dict[str, Any]] = []
+
+    for item in annual_reports[:1]:
+        if not item.get("pdf_url"):
+            continue
+        doc = {
+            "kind": "annual_report",
+            "title": item.get("title", ""),
+            "date": item.get("date", ""),
+            "source": "巨潮资讯",
+            "url": item.get("url", ""),
+            "pdf_url": item.get("pdf_url", ""),
+        }
+        try:
+            downloaded = download_pdf_document(
+                normalized,
+                source="annual",
+                doc_id=str(item.get("announcement_id") or item.get("date") or "annual"),
+                url=str(item.get("pdf_url")),
+                title=str(item.get("title") or "annual"),
+            )
+            extracted = extract_pdf_text(downloaded["path"], max_pages=25, max_chars=80000)
+            doc.update({"downloaded": True, **downloaded, **extracted})
+        except Exception as exc:
+            doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
+        documents.append(doc)
+
+    for item in research_reports[:2]:
+        if not item.get("pdf_url"):
+            continue
+        doc = {
+            "kind": "research_report",
+            "title": item.get("title", ""),
+            "date": item.get("publish_date", ""),
+            "source": item.get("org", "") or "东方财富研报",
+            "rating": item.get("rating", ""),
+            "url": "",
+            "pdf_url": item.get("pdf_url", ""),
+            "eps_this_year": item.get("eps_this_year"),
+            "eps_next_year": item.get("eps_next_year"),
+            "eps_next_two_year": item.get("eps_next_two_year"),
+        }
+        try:
+            downloaded = download_pdf_document(
+                normalized,
+                source="research",
+                doc_id=str(item.get("info_code") or item.get("publish_date") or "research"),
+                url=str(item.get("pdf_url")),
+                title=str(item.get("title") or "research"),
+            )
+            extracted = extract_pdf_text(downloaded["path"], max_pages=12, max_chars=40000)
+            doc.update({"downloaded": True, **downloaded, **extracted})
+        except Exception as exc:
+            doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
+        documents.append(doc)
+
+    result = {
+        "code": normalized,
+        "documents": documents,
+        "summary": {
+            "total": len(documents),
+            "downloaded": sum(1 for doc in documents if doc.get("downloaded")),
+            "text_ready": sum(1 for doc in documents if doc.get("ok") and doc.get("text")),
+            "annual_reports": sum(1 for doc in documents if doc.get("kind") == "annual_report"),
+            "research_reports": sum(1 for doc in documents if doc.get("kind") == "research_report"),
+        },
+    }
+    write_cache(normalized, "document_texts", result)
+    return {**result, "cached": False, "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 
 
 def latest_value(records: list[dict[str, Any]], key: str) -> float | None:
