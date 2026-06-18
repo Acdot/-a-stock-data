@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>迭代校准</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20260617-pehist" />
+    <link rel="stylesheet" href="/static/styles.css?v=20260618-risk-alert" />
   </head>
   <body>
     <main class="shell">
@@ -20,6 +20,14 @@
       </section>
 
       <section id="calibration-status" class="status" hidden></section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h3>校准报告</h3>
+          <span id="calibration-report-summary"></span>
+        </div>
+        <div id="calibration-report" class="report-grid"></div>
+      </section>
 
       <section class="two-column">
         <article class="panel">
@@ -56,6 +64,7 @@
                 <th>增长</th>
                 <th>质量</th>
                 <th>估值</th>
+                <th>PE分位</th>
                 <th>风险</th>
                 <th>主要问题</th>
                 <th>结论</th>
@@ -66,6 +75,6 @@
         </div>
       </section>
     </main>
-    <script src="/static/calibration.js?v=20260617-pehist"></script>
+    <script src="/static/calibration.js?v=20260618-risk-alert"></script>
   </body>
 </html>

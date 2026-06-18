@@ -2,6 +2,8 @@ const statusBox = document.querySelector("#calibration-status");
 let backtestRefreshTimer = null;
 
 const el = {
+  calibrationReportSummary: document.querySelector("#calibration-report-summary"),
+  calibrationReport: document.querySelector("#calibration-report"),
   backtestSummary: document.querySelector("#backtest-summary"),
   groupCalibration: document.querySelector("#group-calibration"),
   buildProgressSummary: document.querySelector("#build-progress-summary"),
@@ -37,6 +39,12 @@ function moduleScore(row, id) {
   return value === null || value === undefined ? "-" : value;
 }
 
+function riskAlertText(row) {
+  const alert = row.risk_alert || {};
+  const reasons = Array.isArray(alert.reasons) && alert.reasons.length ? `：${alert.reasons.slice(0, 2).join("、")}` : "";
+  return alert.level ? `${alert.level}${reasons}` : "-";
+}
+
 function diagnosticText(row) {
   const issues = row.diagnostics?.issues || [];
   if (!issues.length) return "-";
@@ -66,6 +74,108 @@ function lowModuleText(counts) {
     .slice(0, 3)
     .map(([id, count]) => `${moduleNames[id] || id} ${count}`)
     .join(" · ");
+}
+
+function compactSamples(samples, valueKey, suffix = "") {
+  if (!samples || !samples.length) return "<span>暂无</span>";
+  return samples
+    .map((item) => `<span>${item.code} ${item.name || ""}${item[valueKey] === null || item[valueKey] === undefined ? "" : ` ${n(item[valueKey], 1)}${suffix}`}</span>`)
+    .join("");
+}
+
+function renderCalibrationReport(summary) {
+  const report = summary.calibration_report || {};
+  const overall = report.overall || {};
+  const modules = report.module_report || [];
+  const valuation = report.valuation_report || {};
+  const groups = report.group_alerts || [];
+  const reviews = report.review_samples || [];
+  const topModules = modules.slice(0, 3);
+
+  el.calibrationReportSummary.textContent = overall.sample_count
+    ? `已评分 ${overall.scored_count}/${overall.sample_count} · 均分 ${n(overall.avg_score, 2)} · 低分 ${overall.low_count || 0}`
+    : "";
+
+  el.calibrationReport.innerHTML = `
+    <article class="report-card">
+      <h4>规则结论</h4>
+      <ul class="report-list">
+        ${(report.recommendations || []).map((item) => `<li>${item}</li>`).join("")}
+      </ul>
+    </article>
+    <article class="report-card">
+      <h4>模块压力</h4>
+      <div class="module-pressure">
+        ${
+          topModules.length
+            ? topModules
+                .map(
+                  (item) => `
+                    <div>
+                      <strong>${item.name}</strong>
+                      <span>均分 ${n(item.avg_score, 2)} · 低分 ${item.low_count || 0} · 待评 ${item.pending_count || 0} · 复核 ${item.review_count || 0}</span>
+                      <em>${compactSamples(item.low_samples, "score")}</em>
+                    </div>
+                  `
+                )
+                .join("")
+            : empty("暂无模块数据")
+        }
+      </div>
+    </article>
+    <article class="report-card">
+      <h4>估值分位影响</h4>
+      <dl class="kv">
+        ${rows([
+          ["PE分位样本", `${valuation.sample_count || 0} 只`],
+          ["平均PE分位", valuation.avg_percentile === null || valuation.avg_percentile === undefined ? "-" : `${n(valuation.avg_percentile, 1)}%`],
+          ["高于70%", `${valuation.high_percentile_count || 0} 只`],
+          ["估值低分", `${valuation.low_valuation_count || 0} 只`],
+        ])}
+      </dl>
+      <div class="missing-list">${compactSamples(valuation.high_percentile_samples, "pe_percentile", "%")}</div>
+    </article>
+    <article class="report-card">
+      <h4>样本组异常</h4>
+      <div class="report-items">
+        ${
+          groups.length
+            ? groups
+                .map(
+                  (item) => `
+                    <div class="${item.severity || "normal"}">
+                      <strong>${item.name}</strong>
+                      <span>均分 ${n(item.avg_score, 2)} · 完成 ${item.complete || 0}/${item.total || 0}</span>
+                      <em>${(item.reasons || []).join("；")}</em>
+                    </div>
+                  `
+                )
+                .join("")
+            : empty("暂无明显异常样本组")
+        }
+      </div>
+    </article>
+    <article class="report-card wide">
+      <h4>待复核样本</h4>
+      <div class="review-samples">
+        ${
+          reviews.length
+            ? reviews
+                .map(
+                  (item) => `
+                    <div>
+                      <strong>${item.code} ${item.name || ""}</strong>
+                      <span>${item.group || "-"} · 总分 ${item.score ?? "-"}</span>
+                      <em>${item.reason || "-"}</em>
+                    </div>
+                  `
+                )
+                .join("")
+            : empty("暂无需要优先复核的样本")
+        }
+      </div>
+    </article>
+  `;
 }
 
 function renderGroupCalibration(summary) {
@@ -122,6 +232,7 @@ function renderBacktest(data) {
     ? `已评分 ${summary.scored}/${summary.total} · 样本组 ${groupCount} · 平均 ${n(summary.avg_score, 2)} · 高分 ${summary.high_count || 0} · 低分 ${summary.low_count || 0}`
     : "";
   renderGroupCalibration(summary);
+  renderCalibrationReport(summary);
   renderBuildProgress(summary);
   el.backtestTable.innerHTML = (data.samples || [])
     .map(
@@ -136,7 +247,8 @@ function renderBacktest(data) {
           <td>${moduleScore(row, "growth")}</td>
           <td>${moduleScore(row, "moat_proxy")}</td>
           <td>${moduleScore(row, "valuation_safety")}</td>
-          <td>${moduleScore(row, "risk")}</td>
+          <td>${row.pe_percentile === null || row.pe_percentile === undefined ? "-" : `${n(row.pe_percentile, 1)}%`}</td>
+          <td>${riskAlertText(row)}</td>
           <td class="diagnostic-cell" title="${diagnosticTitle(row)}">${diagnosticText(row)}</td>
           <td>${row.conclusion || "-"}</td>
         </tr>
@@ -147,7 +259,7 @@ function renderBacktest(data) {
 
 function scheduleBacktestRefresh(data) {
   const readiness = data.summary?.readiness || {};
-  const shouldRefresh = (readiness.building || 0) > 0 || (readiness.queue_size || 0) > 0;
+  const shouldRefresh = (readiness.building || 0) > 0;
   if (backtestRefreshTimer) window.clearTimeout(backtestRefreshTimer);
   if (!shouldRefresh) {
     hideStatus();

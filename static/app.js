@@ -84,15 +84,16 @@ function empty(message) {
 
 function scoreClass(score) {
   if (score === null || score === undefined) return "pending";
-  if (score >= 4) return "strong";
-  if (score >= 3) return "neutral";
+  if (score >= 8) return "strong";
+  if (score >= 6) return "neutral";
   return "weak";
 }
 
 function renderScoreCards(scores) {
   el.scoreGrid.innerHTML = scores
     .map((card) => {
-      const score = card.score ?? "待评";
+      const score = card.display_score ?? card.score ?? "待评";
+      const classScore = card.id === "risk" ? card.risk_score : card.score;
       const evidenceItems = card.evidence || [];
       const resultEvidence = evidenceItems.filter(
         (item) => item.startsWith("未达标") || item.startsWith("待取数") || item.startsWith("核心条件")
@@ -112,7 +113,7 @@ function renderScoreCards(scores) {
         .join("");
       const evidence = visibleEvidence.map((item) => `<p>${item}</p>`).join("");
       return `
-        <article class="score-card ${scoreClass(card.score)}">
+        <article class="score-card ${scoreClass(classScore)}">
           <div class="score-head">
             <div>
               <h3>${card.name}</h3>
@@ -135,6 +136,12 @@ function renderList(target, items, renderer, emptyText) {
 function moduleScore(row, id) {
   const value = row.scores ? row.scores[id] : null;
   return value === null || value === undefined ? "-" : value;
+}
+
+function riskAlertText(row) {
+  const alert = row.risk_alert || {};
+  const reasons = Array.isArray(alert.reasons) && alert.reasons.length ? `：${alert.reasons.slice(0, 2).join("、")}` : "";
+  return alert.level ? `${alert.level}${reasons}` : "-";
 }
 
 function diagnosticText(row) {
@@ -239,7 +246,7 @@ function renderBacktest(data) {
           <td>${moduleScore(row, "growth")}</td>
           <td>${moduleScore(row, "moat_proxy")}</td>
           <td>${moduleScore(row, "valuation_safety")}</td>
-          <td>${moduleScore(row, "risk")}</td>
+          <td>${riskAlertText(row)}</td>
           <td class="diagnostic-cell" title="${diagnosticTitle(row)}">${diagnosticText(row)}</td>
           <td>${row.conclusion || "-"}</td>
         </tr>
@@ -299,7 +306,7 @@ function render(data) {
   el.stockPrice.textContent = n(quote.price);
   el.stockChange.textContent = `${n(quote.change_amount)} / ${pct(quote.change_percent)}`;
   el.stockChange.className = change >= 0 ? "up" : "down";
-  el.totalScore.textContent = data.total_score ? `${data.total_score}/5` : readiness.core_ready === false ? "建档中" : "-";
+  el.totalScore.textContent = data.total_score ? `${data.total_score}/10` : readiness.core_ready === false ? "建档中" : "-";
   el.conclusion.textContent = data.conclusion || "-";
   el.dateLine.textContent = [
     dates.quote_as_of ? `行情 ${dates.quote_as_of}` : "",

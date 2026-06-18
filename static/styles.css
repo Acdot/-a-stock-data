@@ -411,6 +411,71 @@ dd {
   gap: 10px;
 }
 
+.report-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.report-card {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+}
+
+.report-card.wide {
+  grid-column: span 2;
+}
+
+.report-card h4 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.report-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding-left: 18px;
+}
+
+.report-list li,
+.report-items span,
+.report-items em,
+.module-pressure span,
+.module-pressure em,
+.review-samples span,
+.review-samples em {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.module-pressure,
+.report-items,
+.review-samples {
+  display: grid;
+  gap: 10px;
+}
+
+.module-pressure > div,
+.report-items > div,
+.review-samples > div {
+  display: grid;
+  gap: 4px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 8px;
+}
+
+.module-pressure em,
+.report-items em,
+.review-samples em {
+  font-style: normal;
+}
+
 .calibration-row {
   display: flex;
   justify-content: space-between;
@@ -513,9 +578,14 @@ th {
 
   .quote-strip,
   .score-grid,
+  .report-grid,
   .two-column,
   .three-column {
     grid-template-columns: 1fr;
+  }
+
+  .report-card.wide {
+    grid-column: span 1;
   }
 
   .search {
