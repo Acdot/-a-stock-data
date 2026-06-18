@@ -3,6 +3,9 @@ const codeInput = document.querySelector("#stock-code");
 const statusBox = document.querySelector("#status");
 const resultBox = document.querySelector("#result");
 let backtestRefreshTimer = null;
+let currentCode = "600519";
+let currentScores = [];
+let aiExplanationState = null;
 
 const el = {
   dateLine: document.querySelector("#date-line"),
@@ -14,6 +17,9 @@ const el = {
   totalScore: document.querySelector("#total-score"),
   conclusion: document.querySelector("#conclusion"),
   scoreGrid: document.querySelector("#score-grid"),
+  aiExplainButton: document.querySelector("#ai-explain-button"),
+  aiExplainMeta: document.querySelector("#ai-explain-meta"),
+  aiExplainContent: document.querySelector("#ai-explain-content"),
   backtestSummary: document.querySelector("#backtest-summary"),
   groupCalibration: document.querySelector("#group-calibration"),
   buildProgressSummary: document.querySelector("#build-progress-summary"),
@@ -82,6 +88,20 @@ function empty(message) {
   return `<p class="empty">${message}</p>`;
 }
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function aiTextList(items, limit, fallback = "-") {
+  const values = Array.isArray(items) ? items.slice(0, limit).filter((item) => item !== null && item !== undefined && item !== "") : [];
+  return values.length ? values.map(escapeHtml).join("；") : fallback;
+}
+
 function scoreClass(score) {
   if (score === null || score === undefined) return "pending";
   if (score >= 8) return "strong";
@@ -89,11 +109,52 @@ function scoreClass(score) {
   return "weak";
 }
 
+function aiModuleById(id) {
+  return aiExplanationState?.modulesById?.[id] || null;
+}
+
+function renderAiDetail(module) {
+  if (!module) {
+    return `
+      <div class="card-ai pending">
+        <strong>AI 解读</strong>
+        <p>生成后会把这一模块的解释嵌入这里。</p>
+      </div>
+    `;
+  }
+  return `
+    <div class="card-ai">
+      <div class="card-ai-head">
+        <strong>AI 解读</strong>
+        <span>${escapeHtml(module.title || "")}</span>
+      </div>
+      <p>${escapeHtml(module.summary || "-")}</p>
+      <div class="card-ai-grid">
+        <div>
+          <b>支撑</b>
+          <span>${aiTextList(module.supports, 3)}</span>
+        </div>
+        <div>
+          <b>拖累</b>
+          <span>${aiTextList(module.drags, 3)}</span>
+        </div>
+        <div>
+          <b>复核</b>
+          <span>${aiTextList(module.review_points, 2)}</span>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderScoreCards(scores) {
-  el.scoreGrid.innerHTML = scores
+  const visibleScores = (scores || []).filter((card) => card.id !== "ai_subjective");
+  currentScores = visibleScores;
+  el.scoreGrid.innerHTML = visibleScores
     .map((card) => {
       const score = card.display_score ?? card.score ?? "待评";
       const classScore = card.id === "risk" ? card.risk_score : card.score;
+      const moduleAi = aiModuleById(card.id);
       const evidenceItems = card.evidence || [];
       const resultEvidence = evidenceItems.filter(
         (item) => item.startsWith("未达标") || item.startsWith("待取数") || item.startsWith("核心条件")
@@ -104,25 +165,26 @@ function renderScoreCards(scores) {
         .slice(0, 5)
         .map(
           ([key, value]) => `
-            <li>
-              <span>${key}${metricSource(value)}</span>
-              <strong>${metricValue(value)}</strong>
-            </li>
+            <div class="metric-pill">
+              <span>${escapeHtml(key)}${metricSource(value)}</span>
+              <strong>${escapeHtml(metricValue(value))}</strong>
+            </div>
           `
         )
         .join("");
-      const evidence = visibleEvidence.map((item) => `<p>${item}</p>`).join("");
+      const evidence = visibleEvidence.map((item) => `<p>${escapeHtml(item)}</p>`).join("");
       return `
         <article class="score-card ${scoreClass(classScore)}">
           <div class="score-head">
             <div>
-              <h3>${card.name}</h3>
-              <span>${card.method} · 置信度 ${card.confidence}</span>
+              <h3>${escapeHtml(card.name)}</h3>
+              <span>${escapeHtml(card.method)} · 置信度 ${escapeHtml(card.confidence)}</span>
             </div>
-            <strong>${score}</strong>
+            <strong>${escapeHtml(score)}</strong>
           </div>
-          <ul>${metrics}</ul>
+          <div class="metric-grid">${metrics}</div>
           <div class="evidence">${evidence}</div>
+          ${renderAiDetail(moduleAi)}
         </article>
       `;
     })
@@ -131,6 +193,62 @@ function renderScoreCards(scores) {
 
 function renderList(target, items, renderer, emptyText) {
   target.innerHTML = items && items.length ? items.slice(0, 6).map(renderer).join("") : empty(emptyText);
+}
+
+function renderAiExplanation(data) {
+  if (!el.aiExplainContent || !el.aiExplainMeta) return;
+  if (!data.configured) {
+    aiExplanationState = null;
+    el.aiExplainMeta.textContent = "需要配置 AI_API_KEY 后才能生成";
+    el.aiExplainContent.innerHTML = `
+      <p class="empty">${escapeHtml(data.message || "未配置 AI 接口")}</p>
+      <dl class="kv ai-config">
+        ${rows([
+          ["必填", "AI_API_KEY"],
+          ["可选", "AI_BASE_URL、AI_MODEL"],
+          ["当前模型", escapeHtml(data.model || "-")],
+        ])}
+      </dl>
+    `;
+    renderScoreCards(currentScores);
+    return;
+  }
+  const explanation = data.explanation || {};
+  const modules = Array.isArray(explanation.module_explanations) ? explanation.module_explanations : [];
+  const watchPoints = Array.isArray(explanation.watch_points) ? explanation.watch_points : [];
+  aiExplanationState = {
+    overall: explanation.overall || "",
+    watchPoints,
+    modulesById: Object.fromEntries(modules.map((item) => [item.id, item])),
+  };
+  el.aiExplainMeta.textContent = `${data.cached ? "缓存" : "新生成"} · ${data.model || "-"}${data.as_of ? ` · ${data.as_of}` : ""}`;
+  el.aiExplainContent.innerHTML = `
+    <div class="ai-overall">${escapeHtml(explanation.overall || "暂无总解读")}</div>
+    <div class="ai-watch">
+      <strong>后续关注</strong>
+      <div>${watchPoints.length ? watchPoints.slice(0, 4).map((item) => `<span>${escapeHtml(item)}</span>`).join("") : "<span>暂无</span>"}</div>
+    </div>
+  `;
+  renderScoreCards(currentScores);
+}
+
+async function generateAiExplanation() {
+  if (!currentCode || !el.aiExplainButton) return;
+  el.aiExplainButton.disabled = true;
+  el.aiExplainButton.textContent = "生成中";
+  if (el.aiExplainMeta) el.aiExplainMeta.textContent = "正在生成 AI 解读";
+  try {
+    const response = await fetch(`/api/ai-explain/${currentCode}`, { method: "POST" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "AI 解读生成失败");
+    renderAiExplanation(data);
+  } catch (error) {
+    if (el.aiExplainMeta) el.aiExplainMeta.textContent = "AI 解读失败";
+    if (el.aiExplainContent) el.aiExplainContent.innerHTML = `<p class="empty">${escapeHtml(error.message)}</p>`;
+  } finally {
+    el.aiExplainButton.disabled = false;
+    el.aiExplainButton.textContent = "生成 AI 解读";
+  }
 }
 
 function moduleScore(row, id) {
@@ -293,6 +411,8 @@ function render(data) {
   const concepts = external.concepts || { tags: [] };
   const change = Number(quote.change_percent || 0);
   const readiness = data.readiness || {};
+  currentCode = quote.code;
+  aiExplanationState = null;
 
   el.stockCode.textContent = quote.code;
   el.stockName.textContent = quote.name;
@@ -318,6 +438,8 @@ function render(data) {
     .join(" · ");
 
   renderScoreCards(data.scores || []);
+  if (el.aiExplainMeta) el.aiExplainMeta.textContent = "生成后嵌入每个评分模块，不修改分数";
+  if (el.aiExplainContent) el.aiExplainContent.innerHTML = `<p class="empty">尚未生成 AI 解读。点击后会把解释合并到各评分卡中。</p>`;
   el.financialDate.textContent = dates.income_statement ? `报告期 ${dates.income_statement}` : "";
 
   el.financialList.innerHTML = rows([
@@ -458,6 +580,12 @@ form.addEventListener("submit", async (event) => {
     showStatus(error.message);
   }
 });
+
+if (el.aiExplainButton) {
+  el.aiExplainButton.addEventListener("click", () => {
+    generateAiExplanation();
+  });
+}
 
 loadResearch(codeInput.value).catch((error) => showStatus(error.message));
 if (el.backtestSummary && el.backtestTable) {

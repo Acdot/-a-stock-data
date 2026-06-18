@@ -6,11 +6,14 @@ from pathlib import Path
 from queue import Empty, Queue
 from typing import Any, Callable
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import math
+import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -38,6 +41,7 @@ CACHE_TTL_SECONDS = {
     "holders": 86400,
     "lockup": 21600,
     "announcements": 21600,
+    "ai_explanation": 604800,
 }
 CACHE_LABELS = {
     "quote": "行情",
@@ -52,6 +56,7 @@ CACHE_LABELS = {
     "holders": "股东户数",
     "lockup": "解禁",
     "announcements": "公告",
+    "ai_explanation": "AI解读",
 }
 CORE_SOURCE_NAMES = ["quote", "income_statement", "balance_sheet", "cash_flow", "company"]
 BACKTEST_SAMPLE_GROUPS = {
@@ -83,6 +88,7 @@ CACHE_ITEM_VERSIONS = {
     "income_statement": 4,
     "balance_sheet": 4,
     "cash_flow": 4,
+    "ai_explanation": 1,
 }
 
 
@@ -1068,6 +1074,24 @@ def grade_positive_lower(value: float | None, good_threshold: float, risk_thresh
     if value <= 0:
         return 1
     return grade_lower(value, good_threshold, risk_threshold)
+
+
+def pe_growth_ratio_value(pe: float | None, growth_rate: float | None) -> float | None:
+    if pe is None or pe <= 0 or growth_rate is None or growth_rate <= 0:
+        return None
+    return pe / (growth_rate * 100)
+
+
+def grade_pe_growth_ratio(pe: float | None, growth_rate: float | None, good_threshold: float, risk_threshold: float) -> int | None:
+    if pe is None:
+        return None
+    if pe <= 0:
+        return 1
+    if growth_rate is None:
+        return None
+    if growth_rate <= 0:
+        return 1
+    return grade_positive_lower(pe_growth_ratio_value(pe, growth_rate), good_threshold, risk_threshold)
 
 
 def grade_abs_lower(value: float | None, good_threshold: float, risk_threshold: float | None = None) -> int | None:
@@ -2273,10 +2297,17 @@ def build_scorecards(
     )
     company_type_id = company_type["id"]
     pe_growth_ratio = None
+    pe_growth_ratio_label = "PE/增长比"
+    pe_growth_ratio_source = annual_label
     pb_roe_ratio = None
     best_growth = max(value for value in [revenue_cagr or None, net_profit_cagr or None] if value is not None) if any(value is not None for value in [revenue_cagr, net_profit_cagr]) else None
     if quote.get("pe_ttm") and quote["pe_ttm"] > 0 and best_growth and best_growth > 0:
         pe_growth_ratio = quote["pe_ttm"] / (best_growth * 100)
+    software_growth_anchor = revenue_cagr if revenue_cagr is not None else revenue_long_cagr
+    if company_type_id == "software_light_asset":
+        pe_growth_ratio = pe_growth_ratio_value(to_float(quote.get("pe_ttm")), software_growth_anchor)
+        pe_growth_ratio_label = "PE/收入增长比"
+        pe_growth_ratio_source = recent_growth_label if revenue_cagr is not None else long_growth_label
     if quote.get("pb") is not None and quote["pb"] > 0 and annual_roe_latest and annual_roe_latest > 0:
         pb_roe_ratio = quote["pb"] / annual_roe_latest
     resilience_checks = [
@@ -2338,12 +2369,25 @@ def build_scorecards(
             ("营收稳定性", grade_growth_stability(revenue_growth_stability, thresholds["growth_stability"]), 0.8),
             ("净利稳定性", grade_growth_stability(profit_growth_stability, thresholds["growth_stability"]), 0.9),
         ]
+    elif company_type_id == "software_light_asset":
+        growth_grade_items = [
+            ("十年营收CAGR", grade_growth_rate(revenue_long_cagr, thresholds["revenue_cagr"]), 1.5),
+            ("十年净利润CAGR", grade_growth_rate(net_profit_long_cagr, thresholds["profit_cagr"]), 0.7),
+            ("近三年营收CAGR", grade_growth_rate(revenue_cagr, recent_revenue_threshold), 1.25),
+            ("近三年净利润CAGR", grade_growth_rate(net_profit_cagr, recent_profit_threshold), 0.55),
+            ("营收趋势", grade_growth_trend(revenue_cagr, revenue_long_cagr), 0.9),
+            ("净利趋势", grade_growth_trend(net_profit_cagr, net_profit_long_cagr), 0.45),
+            ("营收稳定性", grade_growth_stability(revenue_growth_stability, thresholds["growth_stability"]), 0.9),
+            ("净利稳定性", grade_growth_stability(profit_growth_stability, thresholds["growth_stability"]), 0.45),
+        ]
     growth_score = weighted_grade([(score, weight) for _, score, weight in growth_grade_items])
     growth_type_notes: list[str] = []
     if company_type_id == "utility_dividend":
         growth_type_notes.append("公用分红类增长更重视稳定性，短期增速下滑只作为弱项提示。")
     elif company_type_id == "cyclical":
         growth_type_notes.append("周期资源类增长更重视周期位置和长期盈利，短期下行按周期压力处理。")
+    elif company_type_id == "software_light_asset":
+        growth_type_notes.append("软件轻资产类增长更重视收入扩张和留存能力，利润波动按研发投入和费用周期弱化处理。")
     moat_checks = [
         (f"多年平均毛利率不低于 {safe_round(thresholds['gross_margin'])}%", None if annual_gross_margin_avg is None else annual_gross_margin_avg > thresholds["gross_margin"]),
         (f"多年平均净利率不低于 {safe_round(thresholds['net_margin'])}%", None if annual_net_margin_avg is None else annual_net_margin_avg > thresholds["net_margin"]),
@@ -2356,8 +2400,35 @@ def build_scorecards(
         ("最新年报ROE", grade_higher(annual_roe_latest, thresholds["roe"]), 1.4),
         ("多年现金利润比", grade_higher(annual_cash_profit_avg, thresholds["cash_profit"]), 1.0),
     ]
+    moat_type_notes: list[str] = []
+    if company_type_id == "software_light_asset":
+        moat_grade_items = [
+            ("多年平均毛利率", grade_higher(annual_gross_margin_avg, thresholds["gross_margin"]), 1.45),
+            ("多年平均净利率", grade_higher(annual_net_margin_avg, thresholds["net_margin"]), 0.75),
+            ("最新年报ROE", grade_higher(annual_roe_latest, thresholds["roe"]), 0.75),
+            ("多年现金利润比", grade_higher(annual_cash_profit_avg, thresholds["cash_profit"]), 1.35),
+        ]
+        moat_type_notes.append("软件轻资产类质量更重视毛利率和现金利润比，ROE/净利率受研发投入和费用周期影响较大。")
     moat_score = weighted_grade([(score, weight) for _, score, weight in moat_grade_items])
-    if company_type_id in ("manufacturing_growth", "software_light_asset"):
+    if company_type_id == "software_light_asset":
+        valuation_checks = [
+            (f"PE 不高于 {safe_round(thresholds['pe_max'] * 1.5)} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"] * 1.5),
+            ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
+            ("PE/收入增长比不高于 5", None if quote.get("pe_ttm") is None or software_growth_anchor is None else quote.get("pe_ttm") > 0 and software_growth_anchor > 0 and (pe_growth_ratio or 999) < 5),
+            (f"多年毛利率不低于 {safe_round(thresholds['gross_margin'])}%", None if annual_gross_margin_avg is None else annual_gross_margin_avg > thresholds["gross_margin"]),
+            (f"多年现金利润比不低于 {safe_round(thresholds['cash_profit'])} 倍", None if annual_cash_profit_avg is None else annual_cash_profit_avg > thresholds["cash_profit"]),
+            ("盈利为正", None if quote.get("pe_ttm") is None else quote["pe_ttm"] > 0),
+        ]
+        valuation_grade_items = [
+            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"], thresholds["pe_max"] * 2), 0.75),
+            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.35),
+            ("PE/收入增长比", grade_pe_growth_ratio(to_float(quote.get("pe_ttm")), software_growth_anchor, 3.0, 6.0), 1.55),
+            ("多年毛利率", grade_higher(annual_gross_margin_avg, thresholds["gross_margin"]), 0.75),
+            ("多年现金利润比", grade_higher(annual_cash_profit_avg, thresholds["cash_profit"]), 0.8),
+            ("盈利为正", grade_positive_flag(quote.get("pe_ttm")), 0.7),
+        ]
+        valuation_method = "软件轻资产估值规则"
+    elif company_type_id == "manufacturing_growth":
         valuation_checks = [
             (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
             ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
@@ -2463,21 +2534,25 @@ def build_scorecards(
     valuation_available = sum(passed is not None for _, passed in valuation_checks)
     valuation_raw_score = weighted_grade([(score, weight) for _, score, weight in valuation_grade_items])
     valuation_score_cap = None
+    profit_route_invalid = False
     valuation_redline_notes: list[str] = []
     pe_ttm_value = to_float(quote.get("pe_ttm"))
     if latest_annual_profit is not None and latest_annual_profit < 0:
         valuation_score_cap = 4
+        profit_route_invalid = True
         valuation_redline_notes.append("估值红线：最新年报净利润为负，估值安全垫最高 4 分。")
     elif pe_ttm_value is not None and pe_ttm_value <= 0:
         if latest_annual_profit is not None and latest_annual_profit > 0:
             valuation_score_cap = 6
+            profit_route_invalid = True
             valuation_redline_notes.append("估值红线：PE TTM 为负但最新年报盈利为正，估值安全垫最高 6 分。")
         else:
             valuation_score_cap = 4
+            profit_route_invalid = True
             valuation_redline_notes.append("估值红线：PE TTM 为负，盈利口径失效，估值安全垫最高 4 分。")
     invalid_valuation_pending_labels: set[str] = set()
-    if valuation_score_cap is not None:
-        invalid_valuation_pending_labels.update({"PE历史分位", "PE/增长比", "PB/ROE"})
+    if profit_route_invalid:
+        invalid_valuation_pending_labels.update({"PE历史分位", "PE/增长比", "PE/收入增长比", "PB/ROE"})
         valuation_redline_notes.append("盈利口径失效时，PE历史分位、PE/增长比等指标不可用，不按普通数据缺口处理。")
     if valuation_score_cap is not None:
         valuation_score = min(valuation_raw_score, valuation_score_cap) if valuation_raw_score is not None else valuation_score_cap
@@ -2571,6 +2646,7 @@ def build_scorecards(
                 f"ROE 使用最新年报，不使用一季报；多年平均 ROE 为 {safe_round(annual_roe_avg)}%。",
                 "真实护城河需要后续结合年报、公告、研报做 AI 证据评分。",
             ]
+            + moat_type_notes
             + grade_notes([(label, score) for label, score, _ in moat_grade_items]),
             "review_required": True,
         },
@@ -2590,7 +2666,7 @@ def build_scorecards(
                 ),
                 "PB": metric(quote.get("pb"), "倍", source=quote_label),
                 "股息率估算": metric(dividend_yield, "%", source="近12个月分红/现价"),
-                "PE/增长比": metric(pe_growth_ratio, "倍", source=annual_label),
+                pe_growth_ratio_label: metric(pe_growth_ratio, "倍", source=pe_growth_ratio_source),
                 "PB/ROE": metric(pb_roe_ratio, "倍", source=latest_annual_income_label),
                 "总市值": metric(quote.get("market_cap_yi"), "亿", source=quote_label),
             },
@@ -2907,6 +2983,232 @@ def research_conclusion(score: float | None, scored_modules: int, flags: list[st
             visible_flags = [visible_flags[0], "风险红线"] if visible_flags else ["风险红线"]
         return f"{conclusion}（{'、'.join(visible_flags)}）"
     return conclusion
+
+
+def ai_config() -> dict[str, Any]:
+    api_key = os.getenv("AI_API_KEY") or os.getenv("OPENAI_API_KEY")
+    base_url = (os.getenv("AI_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+    model = os.getenv("AI_MODEL") or "gpt-4o-mini"
+    return {
+        "configured": bool(api_key),
+        "api_key": api_key,
+        "base_url": base_url,
+        "model": model,
+    }
+
+
+def compact_metric_payload(metrics: dict[str, Any], *, limit: int = 8) -> dict[str, Any]:
+    compact: dict[str, Any] = {}
+    for key, item in list((metrics or {}).items())[:limit]:
+        if isinstance(item, dict):
+            compact[key] = {
+                "value": item.get("value"),
+                "unit": item.get("unit", ""),
+                "source": item.get("source", ""),
+            }
+        else:
+            compact[key] = item
+    return compact
+
+
+def ai_research_payload(research: dict[str, Any]) -> dict[str, Any]:
+    score_cards = []
+    for card in research.get("scores") or []:
+        if card.get("id") == "ai_subjective":
+            continue
+        score_cards.append(
+            {
+                "id": card.get("id"),
+                "name": card.get("name"),
+                "method": card.get("method"),
+                "score": card.get("score"),
+                "display_score": card.get("display_score"),
+                "risk_level": card.get("risk_level"),
+                "risk_reasons": card.get("risk_reasons") or [],
+                "confidence": card.get("confidence"),
+                "metrics": compact_metric_payload(card.get("metrics") or {}),
+                "evidence": (card.get("evidence") or [])[:6],
+            }
+        )
+    return {
+        "company": {
+            "code": (research.get("quote") or {}).get("code"),
+            "name": (research.get("quote") or {}).get("name"),
+            "type": research.get("company_type", {}).get("name"),
+            "type_rationale": research.get("company_type", {}).get("rationale"),
+        },
+        "total_score": research.get("total_score"),
+        "conclusion": research.get("conclusion"),
+        "short_flags": research.get("short_flags") or [],
+        "risk_alert": research.get("risk_alert") or {},
+        "data_dates": research.get("data_dates") or {},
+        "valuation_history": research.get("valuation_history") or {},
+        "scores": score_cards,
+    }
+
+
+def ai_payload_signature(payload: dict[str, Any]) -> str:
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def ai_explanation_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
+    system = (
+        "你是公司研究平台的财务解释助手。你只能解释规则评分，不得重新打分，不得修改分数，"
+        "不得给出买入/卖出指令。回答必须基于输入指标，避免编造输入中没有的数据。"
+        "输出必须是严格 JSON，不要使用 Markdown。"
+    )
+    user = {
+        "task": "请解释当前规则评分结果。",
+        "output_schema": {
+            "overall": "一句话总结，60字以内",
+            "module_explanations": [
+                {
+                    "id": "模块id",
+                    "title": "模块名",
+                    "summary": "一句话解释该模块分数",
+                    "supports": ["主要支撑项，最多3条"],
+                    "drags": ["主要拖累项，最多3条"],
+                    "review_points": ["需要人工复核点，最多2条"],
+                }
+            ],
+            "watch_points": ["全局需要继续研究的问题，最多4条"],
+        },
+        "rules": [
+            "分数和评级以输入为准，不得改分。",
+            "风险模块只解释风险提示，不参与总分。",
+            "如果数据缺失，要明确说缺失，而不是推断。",
+            "语言要直接、具体，避免空话。",
+        ],
+        "payload": payload,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+    ]
+
+
+def parse_ai_json(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?", "", cleaned).strip()
+        cleaned = re.sub(r"```$", "", cleaned).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        return {
+            "overall": cleaned[:300],
+            "module_explanations": [],
+            "watch_points": ["AI 返回内容不是标准 JSON，已按原文展示摘要。"],
+        }
+    if not isinstance(parsed, dict):
+        return {"overall": str(parsed)[:300], "module_explanations": [], "watch_points": []}
+    parsed.setdefault("overall", "")
+    parsed.setdefault("module_explanations", [])
+    parsed.setdefault("watch_points", [])
+    return parsed
+
+
+def ai_http_error_message(status: int, body: str) -> str:
+    error_message = ""
+    error_code = ""
+    error_type = ""
+    try:
+        parsed = json.loads(body)
+        error = parsed.get("error") if isinstance(parsed, dict) else None
+        if isinstance(error, dict):
+            error_message = str(error.get("message") or "")
+            error_code = str(error.get("code") or "")
+            error_type = str(error.get("type") or "")
+    except Exception:
+        error_message = body.strip()
+
+    lower_detail = " ".join([error_message, error_code, error_type]).lower()
+    detail = f"（{error_message[:180]}）" if error_message else ""
+    if status == 401:
+        return f"AI 接口认证失败：API key 无效或没有正确加载。请重新检查 AI_API_KEY。{detail}"
+    if status == 403:
+        return f"AI 接口无权限：当前 key 或项目没有调用该模型的权限。{detail}"
+    if status == 404:
+        return f"AI 模型不存在或不可用：请检查 AI_MODEL 是否填对。当前模型可能没有权限或名称不正确。{detail}"
+    if status == 429:
+        if "insufficient_quota" in lower_detail or "quota" in lower_detail or "billing" in lower_detail:
+            return f"AI 接口额度不足或计费未开通：请检查 OpenAI Platform 的 Billing / Usage。{detail}"
+        return f"AI 接口被限流：请求过快或当前额度暂时不可用，请稍后重试。{detail}"
+    if status >= 500:
+        return f"AI 服务暂时异常：OpenAI 返回 {status}，稍后重试。{detail}"
+    return f"AI 接口请求失败：OpenAI 返回 {status}。{detail}"
+
+
+def call_ai_chat(payload: dict[str, Any]) -> dict[str, Any]:
+    config = ai_config()
+    if not config["configured"]:
+        raise RuntimeError("未配置 AI_API_KEY。请先在环境变量中配置 AI_API_KEY；如使用非 OpenAI 兼容服务，再配置 AI_BASE_URL 和 AI_MODEL。")
+    body = {
+        "model": config["model"],
+        "messages": ai_explanation_prompt(payload),
+        "temperature": 0.2,
+        "response_format": {"type": "json_object"},
+    }
+    request = urllib.request.Request(
+        f"{config['base_url']}/chat/completions",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {config['api_key']}",
+        },
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=45) as response:
+            text = response.read().decode("utf-8", errors="ignore")
+    except urllib.error.HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(ai_http_error_message(exc.code, error_body)) from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"AI 接口连接失败：{exc.reason}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"AI 接口请求失败：{exc}") from exc
+    data = json.loads(text)
+    content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    if not content:
+        raise RuntimeError("AI 接口未返回有效内容")
+    return parse_ai_json(content)
+
+
+def build_ai_explanation(code: str, *, force: bool = False) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    research = build_research(normalized, schedule_updates=False)
+    payload = ai_research_payload(research)
+    signature = ai_payload_signature(payload)
+    cached = read_cache(normalized, "ai_explanation", allow_stale=False)
+    if cached is not None and not force:
+        data = cached.get("data") or {}
+        if data.get("signature") == signature:
+            return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
+
+    config = ai_config()
+    if not config["configured"]:
+        return {
+            "configured": False,
+            "cached": False,
+            "as_of": None,
+            "model": config["model"],
+            "message": "未配置 AI_API_KEY。配置后可生成 AI 解读。",
+            "signature": signature,
+            "explanation": None,
+        }
+
+    explanation = call_ai_chat(payload)
+    result = {
+        "configured": True,
+        "cached": False,
+        "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "model": config["model"],
+        "signature": signature,
+        "explanation": explanation,
+    }
+    write_cache(normalized, "ai_explanation", result)
+    return result
 
 
 def build_research(code: str, *, schedule_updates: bool = True) -> dict[str, Any]:

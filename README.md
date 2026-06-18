@@ -20,12 +20,29 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 http://127.0.0.1:8000
 ```
 
+## AI 解读配置
+
+AI 解读是可选功能。未配置密钥时，页面会正常运行，只是不生成 AI 解读。
+
+```powershell
+$env:AI_API_KEY="你的接口密钥"
+$env:AI_MODEL="gpt-4o-mini"
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+如果使用 OpenAI 兼容接口，可以额外配置：
+
+```powershell
+$env:AI_BASE_URL="https://你的服务地址/v1"
+$env:AI_MODEL="你的模型名"
+```
+
 ## 当前能力
 
 - 输入 6 位 A 股代码查询公司
 - 展示当前价格、涨跌幅、PE TTM、PB、市值
 - 拉取最近财报三表
-- 按公司类型进行 5 分制评分
+- 按公司类型进行 10 分制评分
 - 增长能力使用多年 CAGR 和正增长稳定性
 - 护城河代理使用多年平均毛利率/净利率、最新年报 ROE、多年现金利润比
 - 前台只读本地缓存，后台定时刷新外部数据源

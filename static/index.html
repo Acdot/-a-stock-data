@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>公司研究工作台</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20260618-risk-alert" />
+    <link rel="stylesheet" href="/static/styles.css?v=20260618-ai-review" />
   </head>
   <body>
     <main class="shell">
@@ -49,6 +49,19 @@
               <span>研究结论</span>
               <strong id="conclusion"></strong>
             </div>
+          </div>
+        </section>
+
+        <section class="panel ai-toolbar">
+          <div class="panel-head">
+            <div>
+              <h3>AI 辅助解读</h3>
+              <span id="ai-explain-meta">生成后嵌入每个评分模块，不修改分数</span>
+            </div>
+            <button id="ai-explain-button" type="button">生成 AI 解读</button>
+          </div>
+          <div id="ai-explain-content" class="ai-inline-summary">
+            <p class="empty">尚未生成 AI 解读。点击后会把解释合并到各评分卡中。</p>
           </div>
         </section>
 
@@ -135,6 +148,6 @@
         </section>
       </section>
     </main>
-    <script src="/static/app.js?v=20260618-risk-alert"></script>
+    <script src="/static/app.js?v=20260618-ai-inline2"></script>
   </body>
 </html>

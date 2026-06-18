@@ -7,6 +7,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.data_sources import (
+    build_ai_explanation,
     build_backtest,
     build_research,
     build_valuation,
@@ -63,6 +64,17 @@ def research(code: str) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"数据源请求失败：{exc}") from exc
+
+
+@app.post("/api/ai-explain/{code}")
+def ai_explain(code: str, force: bool = False) -> dict:
+    try:
+        normalize_code(code)
+        return build_ai_explanation(code, force=force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI 解读生成失败：{exc}") from exc
 
 
 @app.get("/api/backtest")

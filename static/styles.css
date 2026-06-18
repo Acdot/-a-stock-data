@@ -110,7 +110,8 @@ span {
 }
 
 input,
-button {
+button,
+select {
   height: 40px;
   border-radius: 6px;
   font-size: 15px;
@@ -120,6 +121,13 @@ input {
   width: 160px;
   border: 1px solid var(--border);
   padding: 0 12px;
+}
+
+select {
+  border: 1px solid var(--border);
+  background: #ffffff;
+  color: var(--text);
+  padding: 0 34px 0 12px;
 }
 
 button {
@@ -193,7 +201,7 @@ button:hover {
 
 .score-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   margin-top: 14px;
 }
@@ -240,26 +248,42 @@ button:hover {
   color: var(--muted);
 }
 
-.score-card ul {
-  list-style: none;
-  padding: 0;
-  margin: 14px 0 0;
+.metric-grid {
   display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  margin-top: 14px;
 }
 
-.score-card li,
+.metric-pill {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfcfd;
+  padding: 9px 10px;
+  min-width: 0;
+}
+
+.metric-pill span {
+  display: block;
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.metric-pill strong {
+  display: block;
+  margin-top: 5px;
+  color: var(--text);
+  font-size: 15px;
+  line-height: 1.25;
+}
+
 .source-list div {
   display: flex;
   justify-content: space-between;
   gap: 12px;
 }
 
-.score-card li strong {
-  color: var(--text);
-}
-
-.score-card li em {
+.metric-pill em {
   display: block;
   margin-top: 3px;
   color: var(--muted);
@@ -274,6 +298,66 @@ button:hover {
 }
 
 .evidence p {
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.card-ai {
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding-top: 12px;
+}
+
+.card-ai.pending {
+  color: var(--muted);
+}
+
+.card-ai-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.card-ai-head strong {
+  color: var(--accent-dark);
+  font-size: 14px;
+}
+
+.card-ai-head span {
+  font-size: 12px;
+}
+
+.card-ai p {
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.card-ai-grid {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.card-ai-grid div {
+  display: grid;
+  grid-template-columns: 44px 1fr;
+  gap: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #ffffff;
+}
+
+.card-ai-grid b {
+  color: var(--accent-dark);
+  font-size: 13px;
+}
+
+.card-ai-grid span {
+  color: var(--text);
   font-size: 13px;
   line-height: 1.5;
 }
@@ -307,6 +391,19 @@ button:hover {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 14px;
+}
+
+.panel-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.select-label {
+  font-size: 13px;
+  color: var(--muted);
 }
 
 .kv {
@@ -530,6 +627,111 @@ dd {
   font-size: 12px;
 }
 
+.ai-toolbar {
+  margin-top: 14px;
+  background: #f8fbfa;
+}
+
+.ai-toolbar .panel-head {
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.ai-toolbar .panel-head div span {
+  display: block;
+  margin-top: 5px;
+  font-size: 13px;
+}
+
+.ai-toolbar button:disabled {
+  cursor: wait;
+  opacity: 0.72;
+}
+
+.ai-inline-summary {
+  display: grid;
+  gap: 10px;
+}
+
+.ai-overall {
+  border-left: 3px solid var(--accent);
+  padding: 10px 12px;
+  background: #eef6f5;
+  color: var(--accent-dark);
+  font-weight: 700;
+  line-height: 1.6;
+}
+
+.ai-module-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.ai-module {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px;
+  background: #fbfcfd;
+}
+
+.ai-module h4 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.ai-module p {
+  margin-bottom: 10px;
+  color: var(--text);
+  line-height: 1.55;
+}
+
+.ai-module div {
+  display: grid;
+  grid-template-columns: 46px 1fr;
+  gap: 8px;
+  padding-top: 7px;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.ai-module div + div {
+  margin-top: 7px;
+}
+
+.ai-module div strong {
+  color: var(--accent-dark);
+}
+
+.ai-watch {
+  display: grid;
+  gap: 8px;
+}
+
+.ai-watch > strong {
+  font-size: 14px;
+}
+
+.ai-watch div {
+  display: grid;
+  gap: 8px;
+}
+
+.ai-watch span {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #fff;
+  font-size: 13px;
+  line-height: 1.55;
+  white-space: normal;
+}
+
+.ai-config {
+  max-width: 520px;
+}
+
 .table-wrap {
   overflow-x: auto;
 }
@@ -579,6 +781,7 @@ th {
   .quote-strip,
   .score-grid,
   .report-grid,
+  .ai-module-list,
   .two-column,
   .three-column {
     grid-template-columns: 1fr;

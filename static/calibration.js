@@ -1,5 +1,7 @@
 const statusBox = document.querySelector("#calibration-status");
 let backtestRefreshTimer = null;
+let currentBacktestData = null;
+let backtestSortMode = "default";
 
 const el = {
   calibrationReportSummary: document.querySelector("#calibration-report-summary"),
@@ -9,6 +11,7 @@ const el = {
   buildProgressSummary: document.querySelector("#build-progress-summary"),
   buildProgress: document.querySelector("#build-progress"),
   backtestTable: document.querySelector("#backtest-table"),
+  backtestSort: document.querySelector("#backtest-sort"),
 };
 
 function showStatus(message) {
@@ -226,6 +229,7 @@ function renderBuildProgress(summary) {
 }
 
 function renderBacktest(data) {
+  currentBacktestData = data;
   const summary = data.summary || {};
   const groupCount = summary.group_summary ? Object.keys(summary.group_summary).length : 0;
   el.backtestSummary.textContent = summary.total
@@ -234,7 +238,33 @@ function renderBacktest(data) {
   renderGroupCalibration(summary);
   renderCalibrationReport(summary);
   renderBuildProgress(summary);
-  el.backtestTable.innerHTML = (data.samples || [])
+  renderBacktestTable(data.samples || []);
+}
+
+function scoreValue(row) {
+  return typeof row.total_score === "number" ? row.total_score : Number.NEGATIVE_INFINITY;
+}
+
+function sortedBacktestRows(samples) {
+  const rows = [...samples];
+  if (backtestSortMode === "score-desc") {
+    return rows.sort((a, b) => scoreValue(b) - scoreValue(a));
+  }
+  if (backtestSortMode === "score-asc") {
+    return rows.sort((a, b) => {
+      const aScore = scoreValue(a);
+      const bScore = scoreValue(b);
+      if (aScore === Number.NEGATIVE_INFINITY && bScore === Number.NEGATIVE_INFINITY) return 0;
+      if (aScore === Number.NEGATIVE_INFINITY) return 1;
+      if (bScore === Number.NEGATIVE_INFINITY) return -1;
+      return aScore - bScore;
+    });
+  }
+  return rows;
+}
+
+function renderBacktestTable(samples) {
+  el.backtestTable.innerHTML = sortedBacktestRows(samples)
     .map(
       (row) => `
         <tr>
@@ -281,3 +311,10 @@ async function loadBacktest() {
 }
 
 loadBacktest().catch((error) => showStatus(error.message));
+
+if (el.backtestSort) {
+  el.backtestSort.addEventListener("change", () => {
+    backtestSortMode = el.backtestSort.value;
+    if (currentBacktestData) renderBacktestTable(currentBacktestData.samples || []);
+  });
+}

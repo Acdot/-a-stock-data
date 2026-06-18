@@ -49,7 +49,15 @@
       <section class="panel">
         <div class="panel-head">
           <h3>样本回测</h3>
-          <span id="backtest-summary"></span>
+          <div class="panel-actions">
+            <span id="backtest-summary"></span>
+            <label class="select-label" for="backtest-sort">排序</label>
+            <select id="backtest-sort">
+              <option value="default">样本顺序</option>
+              <option value="score-desc">总分从高到低</option>
+              <option value="score-asc">总分从低到高</option>
+            </select>
+          </div>
         </div>
         <div class="table-wrap">
           <table>
@@ -75,6 +83,6 @@
         </div>
       </section>
     </main>
-    <script src="/static/calibration.js?v=20260618-risk-alert"></script>
+    <script src="/static/calibration.js?v=20260618-score-sort"></script>
   </body>
 </html>
