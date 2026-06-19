@@ -6,6 +6,9 @@ let backtestRefreshTimer = null;
 let currentCode = "600519";
 let currentScores = [];
 let aiExplanationState = null;
+let documentState = null;
+let aiEvidenceState = null;
+let aiSubjectiveState = null;
 
 const el = {
   dateLine: document.querySelector("#date-line"),
@@ -21,6 +24,8 @@ const el = {
   aiExplainMeta: document.querySelector("#ai-explain-meta"),
   aiExplainContent: document.querySelector("#ai-explain-content"),
   documentButton: document.querySelector("#document-button"),
+  aiEvidenceButton: document.querySelector("#ai-evidence-button"),
+  aiSubjectiveButton: document.querySelector("#ai-subjective-button"),
   documentMeta: document.querySelector("#document-meta"),
   documentList: document.querySelector("#document-list"),
   backtestSummary: document.querySelector("#backtest-summary"),
@@ -254,34 +259,332 @@ async function generateAiExplanation() {
   }
 }
 
-function renderDocuments(data) {
+function documentKindLabel(kind) {
+  if (kind === "annual_report") return "年报";
+  if (kind === "research_report") return "研报";
+  if (kind === "announcement") return "公告";
+  return "材料";
+}
+
+function renderEvidencePreview(data) {
+  const summary = data.evidence_summary || {};
+  const labels = summary.labels || {};
+  const counts = summary.counts || {};
+  const examples = summary.examples || {};
+  const coverage = summary.coverage || {};
+  const entries = Object.entries(labels);
+  if (!entries.length) return "";
+  return `
+    <section class="material-subsection">
+      <div class="material-subhead">
+        <strong>候选证据覆盖</strong>
+        <span>供正式五类框架调用</span>
+      </div>
+      <div class="document-evidence-grid">
+      ${entries
+        .map(([id, label]) => {
+          const sample = (examples[id] || [])[0];
+          const coverageItem = coverage[id] || {};
+          const sampleText = sample?.snippet || "暂未抽到可用证据";
+          const sampleMeta = sample
+            ? `${documentKindLabel(sample.document_kind)} · ${sample.section_name || sample.document_title || "-"}`
+            : "等待更多原文材料";
+          return `
+            <article class="document-evidence-card">
+              <div>
+                <strong>${escapeHtml(label)}</strong>
+                <span>${n(counts[id] || 0, 0)} 条 · ${escapeHtml(coverageItem.level || "不足")}</span>
+              </div>
+              <p>${escapeHtml(sampleText)}</p>
+              <small>${escapeHtml(sampleMeta)}</small>
+            </article>
+          `;
+        })
+        .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderAnnualTopicPreview(data) {
+  const annualDoc = (data.documents || []).find((doc) => doc.kind === "annual_report" && (doc.annual_topics || []).length);
+  if (!annualDoc) return "";
+  const topics = annualDoc.annual_topics || [];
+  const summary = annualDoc.annual_topic_summary || {};
+  return `
+    <section class="annual-topic-review material-subsection">
+      <div class="annual-topic-head">
+        <strong>年报专题扫描</strong>
+        <span>${escapeHtml(summary.coverage || "待确认")} · 覆盖 ${n(summary.covered || 0, 0)}/${n(summary.total || topics.length, 0)} · 有效 ${n(summary.strong || 0, 0)}</span>
+      </div>
+      <div class="annual-topic-grid">
+        ${topics
+          .map((topic) => {
+            const first = (topic.snippets || [])[0];
+            return `
+              <article class="${topic.coverage === "缺失" ? "weak" : ""}">
+                <div>
+                  <strong>${escapeHtml(topic.name || "-")}</strong>
+                  <span>${escapeHtml(topic.coverage || "缺失")} · ${n(topic.hit_count || 0, 0)} 条</span>
+                </div>
+                <p>${escapeHtml(first?.snippet || "暂未在年报中定位到有效片段")}</p>
+              </article>
+            `;
+          })
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderResearchTopicPreview(data) {
+  const summary = data.research_topic_summary || {};
+  const topics = summary.topics || [];
+  if (!topics.length) return "";
+  return `
+    <section class="annual-topic-review material-subsection">
+      <div class="annual-topic-head">
+        <strong>研报专题扫描</strong>
+        <span>${escapeHtml(summary.coverage || "待确认")} · 覆盖 ${n(summary.covered || 0, 0)}/${n(summary.total || topics.length, 0)} · 共识 ${n(summary.strong || 0, 0)}</span>
+      </div>
+      <div class="annual-topic-grid">
+        ${topics
+          .map((topic) => {
+            const first = (topic.examples || [])[0];
+            return `
+              <article class="${topic.document_count ? "" : "weak"}">
+                <div>
+                  <strong>${escapeHtml(topic.name || "-")}</strong>
+                  <span>${n(topic.document_count || 0, 0)} 篇 · ${n(topic.hit_count || 0, 0)} 条</span>
+                </div>
+                <p>${escapeHtml(first?.snippet || "近期研报暂未定位到有效片段")}</p>
+              </article>
+            `;
+          })
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function evidenceDirectionLabel(direction) {
+  if (direction === "positive") return "正面";
+  if (direction === "negative") return "负面";
+  if (direction === "noise") return "噪音";
+  return "中性";
+}
+
+function sentimentLabelShort(sentiment) {
+  if (sentiment === "risk") return "风险";
+  if (sentiment === "positive") return "正向";
+  return "观察";
+}
+
+function renderEventMaterials(data) {
+  const materials = data.event_materials || {};
+  const items = materials.items || [];
+  if (!items.length) return "";
+  const counts = materials.counts || {};
+  return `
+    <section class="event-materials">
+      <div class="ai-evidence-head">
+        <strong>公告/事件材料</strong>
+        <span>风险 ${n(counts.risk || 0, 0)} · 观察 ${n(counts.watch || 0, 0)} · 正向 ${n(counts.positive || 0, 0)}</span>
+      </div>
+      <div class="event-material-list">
+        ${items
+          .slice(0, 8)
+          .map(
+            (item) => `
+              <article>
+                <b class="${item.sentiment || "watch"}">${sentimentLabelShort(item.sentiment)}</b>
+                <div>
+                  <strong>${escapeHtml(item.title || "-")}</strong>
+                  <span>${escapeHtml(`${item.date || "-"} · ${item.category || "-"} · ${item.source || "-"}`)}</span>
+                </div>
+              </article>
+            `
+          )
+          .join("")}
+      </div>
+    </section>
+  `;
+}
+
+function renderAiEvidenceReview(data) {
+  if (!data) return "";
+  if (data.configured === false) {
+    return `<div class="ai-evidence-review"><p class="empty">${escapeHtml(data.message || "未配置 AI，无法精筛证据。")}</p></div>`;
+  }
+  const review = data.review || {};
+  const categories = review.categories || [];
+  if (!categories.length) {
+    return `<div class="ai-evidence-review"><p class="empty">${escapeHtml(review.overall || data.message || "暂无 AI 精筛结果。")}</p></div>`;
+  }
+  return `
+    <section class="ai-evidence-review">
+      <div class="ai-evidence-head">
+        <strong>正式 AI 主观框架</strong>
+        <span>${data.cached ? "缓存" : "新生成"} · ${data.model || "-"}${data.as_of ? ` · ${data.as_of}` : ""}</span>
+      </div>
+      <p>${escapeHtml(review.overall || "AI 已完成候选证据清洗。")}</p>
+      ${renderEventMaterials(data)}
+      <div class="ai-evidence-grid">
+        ${categories
+          .map((item) => {
+            const selected = item.selected_evidence || [];
+            const coverage = item.coverage || {};
+            const eventPart = coverage.event ? ` · 事件 ${n(coverage.event || 0, 0)}` : "";
+            const coverageText = `材料覆盖 ${coverage.level || "不足"} · 候选 ${n(coverage.total || 0, 0)} · 来源 ${n(coverage.source_count || 0, 0)}${eventPart}`;
+            const evidenceLines = selected.length
+              ? selected
+                  .slice(0, 2)
+                  .map(
+                    (ev) => `
+                      <li>
+                        <b class="${ev.direction || "neutral"}">${evidenceDirectionLabel(ev.direction)}</b>
+                        <span>${escapeHtml(ev.reason || ev.snippet || "-")}</span>
+                      </li>
+                    `
+                  )
+                  .join("")
+              : `<li><span>暂无高质量证据，需要人工补充核验。</span></li>`;
+            return `
+              <article>
+                <div>
+                  <strong>${escapeHtml(item.name || "-")}</strong>
+                  <span>证据强度 ${n(item.evidence_strength, 0)}/5</span>
+                </div>
+                <small>${escapeHtml(coverageText)}</small>
+                <p>${escapeHtml(item.conclusion || "-")}</p>
+                <ul>${evidenceLines}</ul>
+              </article>
+            `;
+          })
+          .join("")}
+      </div>
+      ${
+        (review.watch_points || []).length
+          ? `<div class="ai-evidence-watch"><strong>待核验</strong><span>${(review.watch_points || []).map(escapeHtml).join("；")}</span></div>`
+          : ""
+      }
+    </section>
+  `;
+}
+
+function confidenceClass(confidence) {
+  if (confidence === "高") return "high";
+  if (confidence === "低") return "low";
+  return "mid";
+}
+
+function renderSubjectiveScore(data) {
+  if (!data) return "";
+  if (data.configured === false) {
+    return `<section class="subjective-score"><p class="empty">${escapeHtml(data.message || "未配置 AI，无法生成主观评分。")}</p></section>`;
+  }
+  const score = data.score || {};
+  const categories = score.categories || [];
+  if (!categories.length) {
+    return `<section class="subjective-score"><p class="empty">${escapeHtml(data.message || "暂无 AI 主观评分。")}</p></section>`;
+  }
+  return `
+    <section class="subjective-score">
+      <div class="subjective-score-head">
+        <div>
+          <strong>AI 主观评分</strong>
+          <span>${data.cached ? "缓存" : "新生成"} · ${data.model || "-"}${data.as_of ? ` · ${data.as_of}` : ""}</span>
+        </div>
+        <div class="subjective-total">
+          <b>${n(score.overall_score, 1)}</b>
+          <span>${escapeHtml(score.rating || "待评分")}</span>
+        </div>
+      </div>
+      <p>${escapeHtml(score.summary || "AI 已基于主观材料完成五类评分。")}</p>
+      <div class="subjective-grid">
+        ${categories
+          .map((item) => {
+            const negative = (item.negative || []).length ? `<li>${(item.negative || []).map(escapeHtml).join("；")}</li>` : "";
+            const missing = (item.missing || []).length ? `<li>${(item.missing || []).map(escapeHtml).join("；")}</li>` : "";
+            return `
+              <article>
+                <div>
+                  <strong>${escapeHtml(item.name || "-")}</strong>
+                  <span>${n(item.score, 0)}/10</span>
+                </div>
+                <small>
+                  权重 ${n((item.weight || 0) * 100, 0)}% · 
+                  置信度 <b class="${confidenceClass(item.confidence)}">${escapeHtml(item.confidence || "中")}</b> · 
+                  证据强度 ${n(item.evidence_strength, 0)}/5
+                </small>
+                <p>${escapeHtml(item.reason || "-")}</p>
+                ${(negative || missing) ? `<ul>${negative}${missing}</ul>` : ""}
+              </article>
+            `;
+          })
+          .join("")}
+      </div>
+      ${
+        (score.watch_points || []).length
+          ? `<div class="ai-evidence-watch"><strong>后续跟踪</strong><span>${(score.watch_points || []).map(escapeHtml).join("；")}</span></div>`
+          : ""
+      }
+    </section>
+  `;
+}
+
+function renderDocuments(data, persist = true) {
   if (!el.documentMeta || !el.documentList) return;
+  if (persist) documentState = data;
   const summary = data.summary || {};
   const docs = data.documents || [];
-  el.documentMeta.textContent = `${data.cached ? "缓存" : "新提取"} · 原文 ${summary.text_ready || 0}/${summary.total || 0} · 年报 ${summary.annual_reports || 0} · 研报 ${summary.research_reports || 0}${data.as_of ? ` · ${data.as_of}` : ""}`;
-  el.documentList.innerHTML = docs.length
-    ? docs
-        .map((doc) => {
-          const status = doc.ok ? `已提取 ${n(doc.text_length, 0)} 字` : doc.downloaded ? "下载成功，文本提取失败" : "下载失败";
-          const kind = doc.kind === "annual_report" ? "年报" : "研报";
-          const meta = `${kind} · ${doc.date || "-"} · ${doc.source || "-"} · ${status}`;
-          const body = `
-            <strong>${escapeHtml(doc.title || "-")}</strong>
-            <span>${escapeHtml(meta)}</span>
-          `;
-          return doc.pdf_url
-            ? `<a class="list-item" href="${escapeHtml(doc.pdf_url)}" target="_blank" rel="noreferrer">${body}</a>`
-            : `<div class="list-item">${body}</div>`;
-        })
-        .join("")
+  el.documentMeta.textContent = `${data.cached ? "缓存" : "新提取"} · 原文 ${summary.text_ready || 0}/${summary.total || 0} · 年报 ${summary.annual_reports || 0} · 研报 ${summary.research_reports || 0} · 公告 ${summary.announcement_reports || 0} · 证据 ${summary.evidence || 0}${data.as_of ? ` · ${data.as_of}` : ""}`;
+  const evidenceHtml = renderEvidencePreview(data);
+  const annualTopicHtml = renderAnnualTopicPreview(data);
+  const researchTopicHtml = renderResearchTopicPreview(data);
+  const aiEvidenceHtml = aiEvidenceState?.code === data.code ? renderAiEvidenceReview(aiEvidenceState) : "";
+  const aiSubjectiveHtml = aiSubjectiveState?.code === data.code ? renderSubjectiveScore(aiSubjectiveState) : "";
+  const docsHtml = docs.length
+    ? `
+      <div class="document-source-list">
+        ${docs
+          .map((doc) => {
+            const status = doc.ok ? `已提取 ${n(doc.text_length, 0)} 字` : doc.downloaded ? "下载成功，文本提取失败" : "下载失败";
+            const kind = documentKindLabel(doc.kind);
+            const sectionCount = (doc.sections || []).length;
+            const evidenceCount = (doc.evidence || []).length;
+            const meta = `${kind} · ${doc.date || "-"} · ${doc.source || "-"} · ${status} · 章节 ${sectionCount} · 证据 ${evidenceCount}`;
+            const body = `
+              <strong>${escapeHtml(doc.title || "-")}</strong>
+              <span>${escapeHtml(meta)}</span>
+            `;
+            return doc.pdf_url
+              ? `<a class="list-item" href="${escapeHtml(doc.pdf_url)}" target="_blank" rel="noreferrer">${body}</a>`
+              : `<div class="list-item">${body}</div>`;
+          })
+          .join("")}
+      </div>
+    `
     : empty("暂无可用原文材料");
+  const materialLayerHtml = `
+    <details class="material-layer" open>
+      <summary>
+        <strong>材料扫描层</strong>
+        <span>年报/研报/公告原文只负责找材料，正式判断以上方五类框架为准</span>
+      </summary>
+      <div class="material-layer-body">
+        ${annualTopicHtml}${researchTopicHtml}${evidenceHtml}${docsHtml}
+      </div>
+    </details>
+  `;
+  el.documentList.innerHTML = `${aiSubjectiveHtml}${aiEvidenceHtml}${materialLayerHtml}`;
 }
 
 async function loadDocuments() {
   if (!currentCode || !el.documentButton) return;
   el.documentButton.disabled = true;
   el.documentButton.textContent = "准备中";
-  if (el.documentMeta) el.documentMeta.textContent = "正在下载并提取年报/研报原文";
+  if (el.documentMeta) el.documentMeta.textContent = "正在下载并提取年报/研报/重要公告原文";
   try {
     const response = await fetch(`/api/documents/${currentCode}`);
     const data = await response.json();
@@ -293,6 +596,66 @@ async function loadDocuments() {
   } finally {
     el.documentButton.disabled = false;
     el.documentButton.textContent = "准备原文材料";
+  }
+}
+
+async function loadAiEvidenceReview() {
+  if (!currentCode || !el.aiEvidenceButton) return;
+  el.aiEvidenceButton.disabled = true;
+  el.aiEvidenceButton.textContent = "精筛中";
+  if (el.documentMeta) el.documentMeta.textContent = "正在让 AI 清洗并分级候选证据";
+  try {
+    const response = await fetch(`/api/ai-evidence/${currentCode}`, { method: "POST" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "AI 证据精筛失败");
+    aiEvidenceState = data;
+    if (!documentState || documentState.code !== currentCode) {
+      const documentResponse = await fetch(`/api/documents/${currentCode}`);
+      const documentData = await documentResponse.json();
+      if (!documentResponse.ok) throw new Error(documentData.detail || "原文材料准备失败");
+      renderDocuments(documentData);
+    } else {
+      renderDocuments(documentState, false);
+    }
+  } catch (error) {
+    if (el.documentMeta) el.documentMeta.textContent = "AI 证据精筛失败";
+    if (el.documentList) {
+      const currentHtml = documentState?.code === currentCode ? el.documentList.innerHTML : "";
+      el.documentList.innerHTML = `${currentHtml}<p class="empty">${escapeHtml(error.message)}</p>`;
+    }
+  } finally {
+    el.aiEvidenceButton.disabled = false;
+    el.aiEvidenceButton.textContent = "AI 精筛证据";
+  }
+}
+
+async function loadAiSubjectiveScore() {
+  if (!currentCode || !el.aiSubjectiveButton) return;
+  el.aiSubjectiveButton.disabled = true;
+  el.aiSubjectiveButton.textContent = "评分中";
+  if (el.documentMeta) el.documentMeta.textContent = "正在生成 AI 主观评分";
+  try {
+    const response = await fetch(`/api/ai-subjective/${currentCode}`, { method: "POST" });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "AI 主观评分失败");
+    aiSubjectiveState = data;
+    if (!documentState || documentState.code !== currentCode) {
+      const documentResponse = await fetch(`/api/documents/${currentCode}`);
+      const documentData = await documentResponse.json();
+      if (!documentResponse.ok) throw new Error(documentData.detail || "原文材料准备失败");
+      renderDocuments(documentData);
+    } else {
+      renderDocuments(documentState, false);
+    }
+  } catch (error) {
+    if (el.documentMeta) el.documentMeta.textContent = "AI 主观评分失败";
+    if (el.documentList) {
+      const currentHtml = documentState?.code === currentCode ? el.documentList.innerHTML : "";
+      el.documentList.innerHTML = `${currentHtml}<p class="empty">${escapeHtml(error.message)}</p>`;
+    }
+  } finally {
+    el.aiSubjectiveButton.disabled = false;
+    el.aiSubjectiveButton.textContent = "AI 主观评分";
   }
 }
 
@@ -456,8 +819,11 @@ function render(data) {
   const concepts = external.concepts || { tags: [] };
   const change = Number(quote.change_percent || 0);
   const readiness = data.readiness || {};
+  const previousCode = currentCode;
   currentCode = quote.code;
   aiExplanationState = null;
+  if (previousCode !== currentCode) aiEvidenceState = null;
+  if (previousCode !== currentCode) aiSubjectiveState = null;
 
   el.stockCode.textContent = quote.code;
   el.stockName.textContent = quote.name;
@@ -485,8 +851,13 @@ function render(data) {
   renderScoreCards(data.scores || []);
   if (el.aiExplainMeta) el.aiExplainMeta.textContent = "生成后嵌入每个评分模块，不修改分数";
   if (el.aiExplainContent) el.aiExplainContent.innerHTML = `<p class="empty">尚未生成 AI 解读。点击后会把解释合并到各评分卡中。</p>`;
-  if (el.documentMeta) el.documentMeta.textContent = "年报和研报原文按需下载，不参与当前规则分";
-  if (el.documentList) el.documentList.innerHTML = `<p class="empty">尚未准备。点击后会下载最新年报和近期研报，并提取正文。</p>`;
+  if (documentState?.code === quote.code) {
+    renderDocuments(documentState, false);
+  } else {
+    documentState = null;
+    if (el.documentMeta) el.documentMeta.textContent = "年报、研报和重要公告原文按需下载，不参与当前规则分";
+    if (el.documentList) el.documentList.innerHTML = `<p class="empty">尚未准备。点击后会下载最新年报、近期研报和重要公告，并提取正文。</p>`;
+  }
   el.financialDate.textContent = dates.income_statement ? `报告期 ${dates.income_statement}` : "";
 
   el.financialList.innerHTML = rows([
@@ -574,9 +945,24 @@ function render(data) {
     title: `解禁 ${n(item.ratio)}%`,
     meta: `日期 ${item.date || "-"} · ${item.type || "-"}`,
   }));
+  const blocks = (external.block_trades || []).slice(0, 2).map((item) => ({
+    title: `大宗交易 ${pct(item.premium_pct)}`,
+    meta: `日期 ${item.date || "-"} · 买方 ${item.buyer || "-"}`,
+  }));
+  const margin = (external.margin || []).slice(0, 1).map((item) => ({
+    title: `融资余额 ${n((item.margin_balance || 0) / 100000000)} 亿`,
+    meta: `日期 ${item.date || "-"} · 融券余额 ${n((item.short_balance || 0) / 100000000)} 亿`,
+  }));
+  const news = (external.news || [])
+    .filter((item) => !quote.name || (item.title || "").includes(quote.name))
+    .slice(0, 2)
+    .map((item) => ({
+    title: item.title || "新闻线索",
+    meta: `${item.date || "-"} · ${item.source || "-"}`,
+  }));
   renderList(
     el.eventList,
-    [...lockups, ...holders, ...dividends],
+    [...lockups, ...blocks, ...margin, ...holders, ...dividends, ...news],
     (item) => `<div class="list-item"><strong>${item.title}</strong><span>${item.meta}</span></div>`,
     "暂无事件"
   );
@@ -637,6 +1023,18 @@ if (el.aiExplainButton) {
 if (el.documentButton) {
   el.documentButton.addEventListener("click", () => {
     loadDocuments();
+  });
+}
+
+if (el.aiEvidenceButton) {
+  el.aiEvidenceButton.addEventListener("click", () => {
+    loadAiEvidenceReview();
+  });
+}
+
+if (el.aiSubjectiveButton) {
+  el.aiSubjectiveButton.addEventListener("click", () => {
+    loadAiSubjectiveScore();
   });
 }
 

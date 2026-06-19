@@ -69,12 +69,16 @@
           <div class="panel-head">
             <div>
               <h3>主观评分材料</h3>
-              <span id="document-meta">年报和研报原文按需下载，不参与当前规则分</span>
+              <span id="document-meta">年报、研报和重要公告原文按需下载，不参与当前规则分</span>
             </div>
-            <button id="document-button" type="button">准备原文材料</button>
+            <div class="panel-actions">
+              <button id="document-button" type="button">准备原文材料</button>
+              <button id="ai-evidence-button" type="button">AI 精筛证据</button>
+              <button id="ai-subjective-button" type="button">AI 主观评分</button>
+            </div>
           </div>
           <div id="document-list" class="compact-list">
-            <p class="empty">尚未准备。点击后会下载最新年报和近期研报，并提取正文。</p>
+            <p class="empty">尚未准备。点击后会下载最新年报、近期研报和重要公告，并提取正文。</p>
           </div>
         </section>
 
@@ -161,6 +165,6 @@
         </section>
       </section>
     </main>
-    <script src="/static/app.js?v=20260618-documents"></script>
+    <script src="/static/app.js?v=20260619-subjective-score"></script>
   </body>
 </html>

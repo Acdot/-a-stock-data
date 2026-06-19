@@ -8,6 +8,8 @@ from fastapi.staticfiles import StaticFiles
 
 from app.data_sources import (
     build_ai_explanation,
+    build_ai_evidence_review,
+    build_ai_subjective_score,
     build_backtest,
     build_document_texts,
     build_research,
@@ -76,6 +78,28 @@ def ai_explain(code: str, force: bool = False) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"AI 解读生成失败：{exc}") from exc
+
+
+@app.post("/api/ai-evidence/{code}")
+def ai_evidence(code: str, force: bool = False) -> dict:
+    try:
+        normalize_code(code)
+        return build_ai_evidence_review(code, force=force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI 证据精筛失败：{exc}") from exc
+
+
+@app.post("/api/ai-subjective/{code}")
+def ai_subjective(code: str, force: bool = False) -> dict:
+    try:
+        normalize_code(code)
+        return build_ai_subjective_score(code, force=force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"AI 主观评分失败：{exc}") from exc
 
 
 @app.get("/api/documents/{code}")

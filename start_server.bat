@@ -1,7 +1,24 @@
 @echo off
+setlocal EnableExtensions EnableDelayedExpansion
+chcp 65001 >nul
 cd /d "%~dp0"
+
+if exist ".env" (
+  for /f "usebackq tokens=1,* delims==" %%A in (".env") do (
+    set "key=%%A"
+    set "val=%%B"
+    if not "!key!"=="" if not "!key:~0,1!"=="#" set "!key!=!val!"
+  )
+)
+
 echo Starting valuation platform at http://127.0.0.1:8000/
 echo Keep this window open while using the app.
+if not defined AI_API_KEY (
+  echo.
+  echo [Warning] AI_API_KEY is not configured. AI features will be disabled.
+  echo Create a .env file from .env.example if you want AI scoring/explanations.
+  echo.
+)
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 echo.
 echo Server stopped. Press any key to close this window.

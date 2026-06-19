@@ -42,7 +42,12 @@ CACHE_TTL_SECONDS = {
     "holders": 86400,
     "lockup": 21600,
     "announcements": 21600,
+    "news": 21600,
+    "margin": 21600,
+    "block_trades": 21600,
     "ai_explanation": 604800,
+    "ai_evidence_review": 604800,
+    "ai_subjective_score": 604800,
 }
 CACHE_LABELS = {
     "quote": "行情",
@@ -58,7 +63,12 @@ CACHE_LABELS = {
     "holders": "股东户数",
     "lockup": "解禁",
     "announcements": "公告",
+    "news": "新闻",
+    "margin": "融资融券",
+    "block_trades": "大宗交易",
     "ai_explanation": "AI解读",
+    "ai_evidence_review": "AI证据精筛",
+    "ai_subjective_score": "AI主观评分",
 }
 CORE_SOURCE_NAMES = ["quote", "income_statement", "balance_sheet", "cash_flow", "company"]
 BACKTEST_SAMPLE_GROUPS = {
@@ -91,7 +101,13 @@ CACHE_ITEM_VERSIONS = {
     "balance_sheet": 4,
     "cash_flow": 4,
     "ai_explanation": 1,
-    "document_texts": 1,
+    "document_texts": 6,
+    "ai_evidence_review": 3,
+    "ai_subjective_score": 1,
+    "announcements": 4,
+    "news": 1,
+    "margin": 1,
+    "block_trades": 1,
 }
 
 
@@ -311,7 +327,10 @@ def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
         ("dividends", lambda: dividend_history(normalized, 8)),
         ("holders", lambda: holder_num_change(normalized, 8)),
         ("lockup", lambda: lockup_expiry(normalized, 120)),
-        ("announcements", lambda: cninfo_announcements(normalized, 8)),
+        ("announcements", lambda: cninfo_announcements(normalized, 20)),
+        ("news", lambda: eastmoney_stock_news(normalized, 12)),
+        ("margin", lambda: margin_trading(normalized, 20)),
+        ("block_trades", lambda: block_trades(normalized, 20)),
     ]
 
 
@@ -794,6 +813,115 @@ def lockup_expiry(code: str, forward_days: int = 120) -> dict[str, Any]:
     return {"history": [parse(row) for row in history_rows], "upcoming": [parse(row) for row in upcoming_rows]}
 
 
+def margin_trading(code: str, page_size: int = 30) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    rows = eastmoney_datacenter(
+        "RPTA_WEB_RZRQ_GGMX",
+        filter_str=f'(SCODE="{normalized}")',
+        page_size=page_size,
+        sort_columns="DATE",
+        sort_types="-1",
+    )
+    return [
+        {
+            "date": str(row.get("DATE", ""))[:10],
+            "margin_balance": to_float(row.get("RZYE")),
+            "margin_buy": to_float(row.get("RZMRE")),
+            "margin_repay": to_float(row.get("RZCHE")),
+            "short_balance": to_float(row.get("RQYE")),
+            "short_sell_volume": to_float(row.get("RQMCL")),
+            "short_repay_volume": to_float(row.get("RQCHL")),
+            "total_balance": to_float(row.get("RZRQYE")),
+        }
+        for row in rows
+    ]
+
+
+def block_trades(code: str, page_size: int = 20) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    rows = eastmoney_datacenter(
+        "RPT_DATA_BLOCKTRADE",
+        filter_str=f'(SECURITY_CODE="{normalized}")',
+        page_size=page_size,
+        sort_columns="TRADE_DATE",
+        sort_types="-1",
+    )
+    parsed: list[dict[str, Any]] = []
+    for row in rows:
+        close = to_float(row.get("CLOSE_PRICE"))
+        price = to_float(row.get("DEAL_PRICE"))
+        premium = (price / close - 1) * 100 if close and price else None
+        parsed.append(
+            {
+                "date": str(row.get("TRADE_DATE", ""))[:10],
+                "price": price,
+                "close": close,
+                "premium_pct": safe_round(premium),
+                "volume": to_float(row.get("DEAL_VOLUME")),
+                "amount": to_float(row.get("DEAL_AMT")),
+                "buyer": row.get("BUYER_NAME", ""),
+                "seller": row.get("SELLER_NAME", ""),
+            }
+        )
+    return parsed
+
+
+def eastmoney_stock_news(code: str, page_size: int = 20) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    inner_params = json.dumps(
+        {
+            "uid": "",
+            "keyword": normalized,
+            "type": ["cmsArticleWebOld"],
+            "client": "web",
+            "clientType": "web",
+            "clientVersion": "curr",
+            "param": {
+                "cmsArticleWebOld": {
+                    "searchScope": "default",
+                    "sort": "default",
+                    "pageIndex": 1,
+                    "pageSize": page_size,
+                    "preTag": "",
+                    "postTag": "",
+                }
+            },
+        },
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    text = urlopen_text(
+        f"https://search-api-web.eastmoney.com/search/jsonp?{urllib.parse.urlencode({'cb': 'jQuery_news', 'param': inner_params})}",
+        headers={"Referer": "https://so.eastmoney.com/"},
+        retries=2,
+        timeout=15,
+    )
+    try:
+        json_text = text[text.index("(") + 1 : text.rindex(")")]
+        payload = json.loads(json_text)
+    except Exception:
+        return []
+    articles = ((payload.get("result") or {}).get("cmsArticleWebOld") or [])
+    if isinstance(articles, dict):
+        articles = articles.get("list") or []
+    parsed: list[dict[str, Any]] = []
+    for item in articles[:page_size]:
+        title = re.sub(r"<[^>]+>", "", str(item.get("title") or "")).strip()
+        content = re.sub(r"<[^>]+>", "", str(item.get("content") or "")).strip()
+        if not title:
+            continue
+        parsed.append(
+            {
+                "title": title,
+                "content": content[:240],
+                "date": str(item.get("date") or item.get("showTime") or "")[:19],
+                "source": item.get("mediaName", "") or "东方财富新闻",
+                "url": item.get("url", ""),
+            }
+        )
+    return parsed
+
+
 def cninfo_ts_to_date(value: Any) -> str:
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value / 1000).strftime("%Y-%m-%d")
@@ -996,15 +1124,440 @@ def extract_pdf_text(path: str, *, max_pages: int = 20, max_chars: int = 60000) 
         }
 
 
+DOCUMENT_SECTION_RULES = {
+    "annual_report": [
+        ("business_overview", "业务与行业", ["公司从事的主要业务", "主营业务", "报告期内公司所处行业情况", "主要业务"]),
+        ("management_discussion", "经营讨论", ["管理层讨论与分析", "经营情况讨论与分析", "报告期内经营情况"]),
+        ("core_competitiveness", "核心竞争力", ["核心竞争力", "竞争优势", "主要竞争优势"]),
+        ("future_plan", "未来展望", ["未来发展", "经营计划", "公司未来发展的展望", "发展战略"]),
+        ("risk_factors", "风险因素", ["可能面对的风险", "风险因素", "主要风险", "公司面临的风险"]),
+        ("capital_allocation", "资本配置", ["利润分配", "现金分红", "回购", "股权激励", "募集资金"]),
+        ("governance_events", "治理与重大事项", ["重大事项", "关联交易", "诉讼", "处罚", "担保"]),
+    ],
+    "research_report": [
+        ("core_view", "核心观点", ["核心观点", "投资要点", "事件", "点评", "报告摘要"]),
+        ("investment_logic", "投资逻辑", ["投资逻辑", "投资建议", "推荐逻辑", "评级"]),
+        ("profit_forecast", "盈利预测", ["盈利预测", "业绩预测", "利润预测", "EPS", "估值"]),
+        ("industry_judgment", "行业判断", ["行业", "需求", "竞争", "价格", "渠道", "市场"]),
+        ("risk_warning", "风险提示", ["风险提示", "风险因素", "下行风险"]),
+    ],
+    "announcement": [
+        ("event_summary", "事项概述", ["重要内容提示", "特别提示", "一、", "本公司", "公司"]),
+        ("decision_detail", "决议与方案", ["审议通过", "具体内容", "方案", "议案", "实施"]),
+        ("risk_warning", "风险提示", ["风险提示", "不确定性", "可能存在风险", "重大风险"]),
+    ],
+}
+
+EVIDENCE_RULES = [
+    ("moat", "真实护城河", ["品牌", "渠道", "客户", "粘性", "规模", "成本", "专利", "技术", "牌照", "资源", "定价权", "市占率", "高端"]),
+    ("industry", "行业格局与空间", ["行业", "需求", "竞争", "价格战", "市场空间", "渗透率", "周期", "政策", "消费", "景气"]),
+    ("management", "管理层与资本配置", ["管理层", "战略", "改革", "分红", "回购", "股权激励", "资本开支", "并购", "治理", "股东回报"]),
+    ("execution", "业务质量与执行", ["产品", "渠道", "产能", "库存", "订单", "交付", "研发", "营销", "费用", "直营", "经销"]),
+    ("risk", "非财务风险", ["风险", "诉讼", "处罚", "监管", "关联交易", "担保", "减持", "质押", "客户集中", "供应商", "存货", "商誉"]),
+]
+
+ANNUAL_TOPIC_RULES = [
+    ("business_model", "商业模式与产品", ["主要业务", "主营业务", "经营模式", "主要产品", "产品结构", "业务模式"]),
+    ("industry_position", "行业地位与格局", ["行业地位", "行业格局", "竞争格局", "市场地位", "市场占有率", "行业排名"]),
+    ("core_competitiveness", "核心竞争力", ["核心竞争力", "竞争优势", "品牌优势", "渠道优势", "技术优势", "成本优势"]),
+    ("revenue_structure", "收入结构", ["主营业务分行业", "主营业务分产品", "主营业务分地区", "分销售模式", "营业收入构成", "收入构成"]),
+    ("channel_sales", "渠道与销售", ["销售模式", "经销", "直销", "渠道", "客户", "门店", "线上", "线下"]),
+    ("production_inventory", "产销量与库存", ["生产量", "销售量", "库存量", "产销量", "存货", "合同负债", "订单"]),
+    ("rd_innovation", "研发与创新", ["研发投入", "研发人员", "研发项目", "专利", "技术", "创新", "新产品"]),
+    ("customers_suppliers", "客户与供应商", ["前五名客户", "前五名供应商", "客户集中", "供应商集中", "采购额", "销售额"]),
+    ("capital_allocation", "资本配置与股东回报", ["利润分配", "现金分红", "分红", "回购", "资本开支", "募集资金", "股东回报"]),
+    ("governance_incentive", "治理与激励", ["公司治理", "内部控制", "股权激励", "员工持股", "董事会", "管理层", "关联交易"]),
+    ("risk_factors", "风险因素", ["可能面对的风险", "风险因素", "主要风险", "公司面临的风险", "不确定性"]),
+]
+
+RESEARCH_TOPIC_RULES = [
+    ("core_view", "核心观点", ["核心观点", "投资要点", "事件", "点评", "报告摘要", "投资建议"]),
+    ("earnings_review", "业绩拆解", ["业绩", "收入", "营业收入", "归母净利润", "利润", "毛利率", "费用率", "净利率", "同比", "环比"]),
+    ("growth_drivers", "增长驱动", ["增长", "驱动", "放量", "提价", "新品", "渠道", "扩张", "需求", "动销", "改革"]),
+    ("industry_view", "行业判断", ["行业", "需求", "竞争", "价格", "库存", "景气", "周期", "政策", "消费"]),
+    ("moat_competition", "护城河与竞争", ["品牌", "渠道", "竞争优势", "市占率", "定价权", "高端", "份额", "壁垒", "龙头"]),
+    ("forecast_valuation", "盈利预测与估值", ["盈利预测", "业绩预测", "EPS", "PE", "估值", "目标价", "DCF", "股息率"]),
+    ("catalysts", "催化剂与跟踪点", ["催化", "展望", "改革", "新品", "价格", "渠道", "分红", "回购", "预期"]),
+    ("risk_assumptions", "风险与假设", ["风险提示", "风险因素", "不及预期", "假设", "下行风险", "宏观经济", "消费信心"]),
+]
+
+DOCUMENT_TOPIC_RULES = {
+    "annual_report": ANNUAL_TOPIC_RULES,
+    "research_report": RESEARCH_TOPIC_RULES,
+}
+
+
+def compact_whitespace(text: str) -> str:
+    return re.sub(r"\s+", " ", text or "").strip()
+
+
+def sentence_snippet(text: str, position: int, *, radius: int = 120) -> str:
+    start = max(0, position - radius)
+    end = min(len(text), position + radius)
+    snippet = text[start:end]
+    left = max(snippet.rfind("。", 0, radius), snippet.rfind("；", 0, radius), snippet.rfind("\n", 0, radius))
+    if left > 0:
+        snippet = snippet[left + 1 :]
+    right_candidates = [idx for idx in [snippet.find("。", radius), snippet.find("；", radius), snippet.find("\n", radius)] if idx >= 0]
+    if right_candidates:
+        snippet = snippet[: min(right_candidates) + 1]
+    return compact_whitespace(snippet)
+
+
+def looks_like_toc_snippet(snippet: str) -> bool:
+    compact = compact_whitespace(snippet)
+    if len(compact) < 24:
+        return True
+    boilerplate_hits = sum(
+        1
+        for token in ["敬请参阅", "免责声明", "证券研究报告", "分析师", "执业证书", "评级说明", "风险揭示"]
+        if token in compact
+    )
+    if boilerplate_hits >= 2:
+        return True
+    if compact.count(".") >= 8 or compact.count("·") >= 8:
+        return True
+    if "目录" in compact[:80] and ("页" in compact[:120] or "......" in compact):
+        return True
+    if re.search(r"第[一二三四五六七八九十]+节.{0,40}第?\s*\d+\s*页", compact):
+        return True
+    return False
+
+
+def topic_snippets(text: str, keywords: list[str], *, limit: int = 6, radius: int = 260) -> list[dict[str, Any]]:
+    snippets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for keyword in keywords:
+        search_from = 0
+        hits = 0
+        while hits < 40:
+            pos = text.find(keyword, search_from)
+            if pos < 0:
+                break
+            search_from = pos + len(keyword)
+            hits += 1
+            snippet = sentence_snippet(text, pos, radius=radius)
+            if looks_like_toc_snippet(snippet):
+                continue
+            key = snippet[:120]
+            if key in seen:
+                continue
+            seen.add(key)
+            snippets.append({"keyword": keyword, "snippet": snippet[:520]})
+            if len(snippets) >= limit:
+                return snippets
+    return snippets
+
+
+def analyze_document_topics(kind: str, text: str, *, limit: int = 6, radius: int = 260) -> dict[str, Any]:
+    rules = DOCUMENT_TOPIC_RULES.get(kind, [])
+    topics: list[dict[str, Any]] = []
+    for topic_id, name, keywords in rules:
+        snippets = topic_snippets(text, keywords, limit=limit, radius=radius)
+        topics.append(
+            {
+                "id": topic_id,
+                "name": name,
+                "hit_count": len(snippets),
+                "coverage": "有材料" if len(snippets) >= 3 else "偏少" if snippets else "缺失",
+                "snippets": snippets,
+            }
+        )
+    covered = sum(1 for topic in topics if topic["hit_count"] > 0)
+    strong = sum(1 for topic in topics if topic["hit_count"] >= 3)
+    summary = {
+        "total": len(topics),
+        "covered": covered,
+        "strong": strong,
+        "coverage": "较完整" if strong >= max(1, int(len(topics) * 0.72)) else "一般" if covered >= max(1, int(len(topics) * 0.62)) else "偏少",
+    }
+    return {"topics": topics, "summary": summary}
+
+
+def analyze_annual_report_text(text: str) -> dict[str, Any]:
+    analyzed = analyze_document_topics("annual_report", text, limit=6, radius=260)
+    return {
+        "annual_topics": analyzed["topics"],
+        "annual_topic_summary": analyzed["summary"],
+    }
+
+
+def analyze_research_report_text(text: str) -> dict[str, Any]:
+    analyzed = analyze_document_topics("research_report", text, limit=5, radius=230)
+    return {
+        "research_topics": analyzed["topics"],
+        "research_topic_summary": analyzed["summary"],
+    }
+
+
+IMPORTANT_ANNOUNCEMENT_KEYWORDS = [
+    "分红",
+    "利润分配",
+    "回购",
+    "股权激励",
+    "员工持股",
+    "减持",
+    "增持",
+    "质押",
+    "解除质押",
+    "解禁",
+    "限售",
+    "处罚",
+    "监管",
+    "问询",
+    "回复",
+    "诉讼",
+    "仲裁",
+    "担保",
+    "关联交易",
+    "重大合同",
+    "对外投资",
+    "收购",
+    "并购",
+    "资产重组",
+    "业绩预告",
+    "业绩快报",
+    "董事",
+    "高级管理人员",
+]
+
+LOW_VALUE_ANNOUNCEMENT_KEYWORDS = [
+    "独立董事候选人声明",
+    "独立董事提名人声明",
+    "法律意见书",
+    "会议资料",
+    "章程",
+    "规则",
+]
+
+
+def is_important_announcement(title: str) -> bool:
+    clean = title or ""
+    if any(keyword in clean for keyword in LOW_VALUE_ANNOUNCEMENT_KEYWORDS):
+        return False
+    return any(keyword in clean for keyword in IMPORTANT_ANNOUNCEMENT_KEYWORDS)
+
+
+def select_important_announcements(announcements: list[dict[str, Any]], *, limit: int = 4) -> list[dict[str, Any]]:
+    selected: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in announcements:
+        title = str(item.get("title") or "")
+        pdf_url = str(item.get("pdf_url") or "")
+        announcement_id = str(item.get("announcement_id") or title)
+        if not title or not pdf_url or announcement_id in seen:
+            continue
+        if not is_important_announcement(title):
+            continue
+        seen.add(announcement_id)
+        selected.append(item)
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def locate_document_sections(kind: str, text: str, *, max_section_chars: int = 9000) -> list[dict[str, Any]]:
+    rules = DOCUMENT_SECTION_RULES.get(kind, [])
+    located: list[dict[str, Any]] = []
+    for section_id, label, keywords in rules:
+        positions = [(text.find(keyword), keyword) for keyword in keywords if text.find(keyword) >= 0]
+        if not positions:
+            continue
+        start, keyword = min(positions, key=lambda item: item[0])
+        end = min(len(text), start + max_section_chars)
+        later_positions: list[int] = []
+        for other_id, _, other_keywords in rules:
+            if other_id == section_id:
+                continue
+            for other_keyword in other_keywords:
+                pos = text.find(other_keyword, start + len(keyword))
+                if pos > start:
+                    later_positions.append(pos)
+        if later_positions:
+            end = min(end, min(later_positions))
+        excerpt = compact_whitespace(text[start:end])
+        located.append(
+            {
+                "id": section_id,
+                "name": label,
+                "keyword": keyword,
+                "start": start,
+                "text_length": len(excerpt),
+                "excerpt": excerpt[:4500],
+            }
+        )
+    return located
+
+
+def extract_document_evidence(kind: str, text: str, sections: list[dict[str, Any]], *, per_category: int = 12) -> list[dict[str, Any]]:
+    search_blocks = sections or [{"id": "full_text", "name": "全文", "excerpt": text[:50000]}]
+    evidence: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for category_id, category_name, keywords in EVIDENCE_RULES:
+        count = 0
+        for block in search_blocks:
+            source_text = block.get("excerpt") or ""
+            for keyword in keywords:
+                search_from = 0
+                while count < per_category:
+                    pos = source_text.find(keyword, search_from)
+                    if pos < 0:
+                        break
+                    search_from = pos + len(keyword)
+                    snippet = sentence_snippet(source_text, pos, radius=150)
+                    if len(snippet) < 12:
+                        continue
+                    key = (category_id, snippet[:100])
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    evidence.append(
+                        {
+                            "category": category_id,
+                            "category_name": category_name,
+                            "keyword": keyword,
+                            "section_id": block.get("id"),
+                            "section_name": block.get("name"),
+                            "snippet": snippet[:420],
+                        }
+                    )
+                    count += 1
+            if count >= per_category:
+                break
+    return evidence
+
+
+def analyze_document_text(kind: str, text: str) -> dict[str, Any]:
+    clean_text = text or ""
+    sections = locate_document_sections(kind, clean_text)
+    evidence = extract_document_evidence(kind, clean_text, sections)
+    counts: dict[str, int] = {}
+    for item in evidence:
+        category = str(item.get("category") or "")
+        counts[category] = counts.get(category, 0) + 1
+    return {
+        "sections": sections,
+        "evidence": evidence,
+        "evidence_counts": counts,
+    }
+
+
+def evidence_coverage_level(total: int, annual_count: int, research_count: int, source_count: int) -> str:
+    if total >= 18 and annual_count >= 3 and research_count >= 6 and source_count >= 3:
+        return "充足"
+    if total >= 8 and source_count >= 2:
+        return "一般"
+    if total >= 3:
+        return "偏少"
+    return "不足"
+
+
+def aggregate_document_evidence(documents: list[dict[str, Any]]) -> dict[str, Any]:
+    counts = {category_id: 0 for category_id, _, _ in EVIDENCE_RULES}
+    examples: dict[str, list[dict[str, Any]]] = {category_id: [] for category_id, _, _ in EVIDENCE_RULES}
+    coverage: dict[str, dict[str, Any]] = {
+        category_id: {"total": 0, "annual": 0, "research": 0, "source_count": 0, "level": "不足"}
+        for category_id, _, _ in EVIDENCE_RULES
+    }
+    sources: dict[str, set[str]] = {category_id: set() for category_id, _, _ in EVIDENCE_RULES}
+    for doc in documents:
+        for item in doc.get("evidence") or []:
+            category = item.get("category")
+            if category not in counts:
+                continue
+            counts[category] += 1
+            coverage[category]["total"] += 1
+            if doc.get("kind") == "annual_report":
+                coverage[category]["annual"] += 1
+            if doc.get("kind") == "research_report":
+                coverage[category]["research"] += 1
+            source_key = f"{doc.get('kind') or '-'}:{doc.get('title') or doc.get('source') or '-'}"
+            sources[category].add(source_key)
+            if len(examples[category]) < 25:
+                examples[category].append(
+                    {
+                        "document_title": doc.get("title"),
+                        "document_kind": doc.get("kind"),
+                        "document_date": doc.get("date"),
+                        "source": doc.get("source"),
+                        **item,
+                    }
+                )
+    for category_id, item in coverage.items():
+        item["source_count"] = len(sources[category_id])
+        item["level"] = evidence_coverage_level(
+            int(item["total"]),
+            int(item["annual"]),
+            int(item["research"]),
+            int(item["source_count"]),
+        )
+    labels = {category_id: category_name for category_id, category_name, _ in EVIDENCE_RULES}
+    return {
+        "counts": counts,
+        "labels": labels,
+        "examples": examples,
+        "coverage": coverage,
+    }
+
+
+def aggregate_research_topics(documents: list[dict[str, Any]]) -> dict[str, Any]:
+    labels = {topic_id: name for topic_id, name, _ in RESEARCH_TOPIC_RULES}
+    topics = {
+        topic_id: {
+            "id": topic_id,
+            "name": name,
+            "document_count": 0,
+            "hit_count": 0,
+            "examples": [],
+        }
+        for topic_id, name in labels.items()
+    }
+    for doc in documents:
+        if doc.get("kind") != "research_report":
+            continue
+        for topic in doc.get("research_topics") or []:
+            topic_id = topic.get("id")
+            if topic_id not in topics:
+                continue
+            hit_count = int(topic.get("hit_count") or 0)
+            if hit_count <= 0:
+                continue
+            topics[topic_id]["document_count"] += 1
+            topics[topic_id]["hit_count"] += hit_count
+            if len(topics[topic_id]["examples"]) < 3:
+                first = (topic.get("snippets") or [{}])[0]
+                topics[topic_id]["examples"].append(
+                    {
+                        "document_title": doc.get("title"),
+                        "document_date": doc.get("date"),
+                        "source": doc.get("source"),
+                        "keyword": first.get("keyword"),
+                        "snippet": first.get("snippet"),
+                    }
+                )
+    topic_list = list(topics.values())
+    covered = sum(1 for topic in topic_list if topic["document_count"] > 0)
+    strong = sum(1 for topic in topic_list if topic["document_count"] >= 2)
+    return {
+        "total": len(topic_list),
+        "covered": covered,
+        "strong": strong,
+        "coverage": "较完整" if strong >= 5 else "一般" if covered >= 5 else "偏少",
+        "topics": topic_list,
+    }
+
+
 def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
     normalized = normalize_code(code)
     cached = read_cache(normalized, "document_texts", allow_stale=False)
     if cached is not None and not force:
         data = cached.get("data") or {}
-        return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
+        if data.get("schema_version") == 6 and data.get("evidence_summary"):
+            return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
 
     annual_reports = cninfo_annual_reports(normalized, 2)
-    research_reports = eastmoney_reports(normalized, 3)
+    research_reports = eastmoney_reports(normalized, 8)
+    announcements = cninfo_announcements(normalized, 20)
     documents: list[dict[str, Any]] = []
 
     for item in annual_reports[:1]:
@@ -1026,13 +1579,17 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
                 url=str(item.get("pdf_url")),
                 title=str(item.get("title") or "annual"),
             )
-            extracted = extract_pdf_text(downloaded["path"], max_pages=25, max_chars=80000)
+            extracted = extract_pdf_text(downloaded["path"], max_pages=220, max_chars=700000)
             doc.update({"downloaded": True, **downloaded, **extracted})
+            if extracted.get("text"):
+                annual_text = str(extracted.get("text") or "")
+                doc.update(analyze_document_text("annual_report", annual_text))
+                doc.update(analyze_annual_report_text(annual_text))
         except Exception as exc:
             doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
         documents.append(doc)
 
-    for item in research_reports[:2]:
+    for item in research_reports[:5]:
         if not item.get("pdf_url"):
             continue
         doc = {
@@ -1055,13 +1612,46 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
                 url=str(item.get("pdf_url")),
                 title=str(item.get("title") or "research"),
             )
-            extracted = extract_pdf_text(downloaded["path"], max_pages=12, max_chars=40000)
+            extracted = extract_pdf_text(downloaded["path"], max_pages=24, max_chars=90000)
             doc.update({"downloaded": True, **downloaded, **extracted})
+            if extracted.get("text"):
+                research_text = str(extracted.get("text") or "")
+                doc.update(analyze_document_text("research_report", research_text))
+                doc.update(analyze_research_report_text(research_text))
         except Exception as exc:
             doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
         documents.append(doc)
 
+    for item in select_important_announcements(announcements, limit=4):
+        doc = {
+            "kind": "announcement",
+            "title": item.get("title", ""),
+            "date": item.get("date", ""),
+            "source": item.get("type", "") or "巨潮公告",
+            "url": item.get("url", ""),
+            "pdf_url": item.get("pdf_url", ""),
+        }
+        try:
+            downloaded = download_pdf_document(
+                normalized,
+                source="announcement",
+                doc_id=str(item.get("announcement_id") or item.get("date") or "announcement"),
+                url=str(item.get("pdf_url")),
+                title=str(item.get("title") or "announcement"),
+            )
+            extracted = extract_pdf_text(downloaded["path"], max_pages=18, max_chars=80000)
+            doc.update({"downloaded": True, **downloaded, **extracted})
+            if extracted.get("text"):
+                announcement_text = str(extracted.get("text") or "")
+                doc.update(analyze_document_text("announcement", announcement_text))
+        except Exception as exc:
+            doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
+        documents.append(doc)
+
+    evidence_summary = aggregate_document_evidence(documents)
+    research_topic_summary = aggregate_research_topics(documents)
     result = {
+        "schema_version": 6,
         "code": normalized,
         "documents": documents,
         "summary": {
@@ -1070,7 +1660,16 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
             "text_ready": sum(1 for doc in documents if doc.get("ok") and doc.get("text")),
             "annual_reports": sum(1 for doc in documents if doc.get("kind") == "annual_report"),
             "research_reports": sum(1 for doc in documents if doc.get("kind") == "research_report"),
+            "announcement_reports": sum(1 for doc in documents if doc.get("kind") == "announcement"),
+            "sections": sum(len(doc.get("sections") or []) for doc in documents),
+            "evidence": sum(len(doc.get("evidence") or []) for doc in documents),
+            "annual_topics": sum(len(doc.get("annual_topics") or []) for doc in documents),
+            "annual_topics_covered": sum(1 for doc in documents for topic in (doc.get("annual_topics") or []) if topic.get("hit_count")),
+            "research_topics": sum(len(doc.get("research_topics") or []) for doc in documents),
+            "research_topics_covered": sum(1 for doc in documents for topic in (doc.get("research_topics") or []) if topic.get("hit_count")),
         },
+        "evidence_summary": evidence_summary,
+        "research_topic_summary": research_topic_summary,
     }
     write_cache(normalized, "document_texts", result)
     return {**result, "cached": False, "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
@@ -1893,6 +2492,214 @@ def qualitative_metrics(evidence: dict[str, Any]) -> dict[str, Any]:
         "观察线索": metric(evidence.get("watch_count"), "条", digits=0),
         "正向线索": metric(evidence.get("positive_count"), "条", digits=0),
     }
+
+
+def build_event_materials(research: dict[str, Any]) -> dict[str, Any]:
+    external = research.get("external") or {}
+    qualitative = research.get("qualitative_evidence") or {}
+    company_name = str((research.get("quote") or {}).get("name") or "")
+    items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add_item(sentiment: str, category: str, title: str, date_text: str = "", source: str = "", url: str = "", detail: str = "") -> None:
+        key = (sentiment, category, title[:120])
+        if key in seen or not title:
+            return
+        seen.add(key)
+        items.append(
+            {
+                "sentiment": sentiment,
+                "category": category,
+                "title": title,
+                "date": date_text,
+                "source": source,
+                "url": url,
+                "detail": detail,
+            }
+        )
+
+    for item in qualitative.get("items") or []:
+        add_item(
+            str(item.get("sentiment") or "watch"),
+            str(item.get("category") or "事件线索"),
+            str(item.get("title") or ""),
+            str(item.get("date") or ""),
+            str(item.get("source") or ""),
+            str(item.get("url") or ""),
+        )
+
+    ordinary_announcement_count = 0
+    for item in external.get("announcements") or []:
+        title = str(item.get("title") or "")
+        matched = classify_qualitative_title(title)
+        if matched:
+            sentiment, category = matched
+        else:
+            low_value_title = any(token in title for token in ["独立董事候选人声明", "独立董事提名人声明", "会议资料", "法律意见书"])
+            if low_value_title or ordinary_announcement_count >= 5:
+                continue
+            ordinary_announcement_count += 1
+            sentiment, category = "watch", "普通公告"
+        add_item(
+            sentiment,
+            category,
+            title,
+            str(item.get("date") or ""),
+            f"公告/{item.get('type') or '-'}",
+            str(item.get("url") or ""),
+            f"公告ID {item.get('announcement_id') or '-'}",
+        )
+
+    for item in (external.get("lockup") or {}).get("upcoming") or []:
+        ratio_value = to_float(item.get("ratio"))
+        sentiment = "risk" if ratio_value is not None and ratio_value >= 1 else "watch"
+        add_item(
+            sentiment,
+            "限售解禁",
+            f"未来解禁 {safe_round(ratio_value) if ratio_value is not None else '-'}%",
+            str(item.get("date") or ""),
+            "解禁",
+            "",
+            str(item.get("type") or ""),
+        )
+
+    for item in (external.get("holders") or [])[:3]:
+        change = to_float(item.get("change_ratio"))
+        if change is None:
+            continue
+        sentiment = "risk" if change >= 10 else "positive" if change <= -10 else "watch"
+        category = "筹码分散" if change >= 10 else "筹码集中" if change <= -10 else "股东户数"
+        add_item(
+            sentiment,
+            category,
+            f"股东户数环比 {safe_round(change)}%",
+            str(item.get("date") or ""),
+            "股东户数",
+            "",
+            f"股东户数 {item.get('holder_num') or '-'}",
+        )
+
+    for item in (external.get("dividends") or [])[:3]:
+        bonus = to_float(item.get("bonus_rmb"))
+        if bonus is None:
+            continue
+        add_item(
+            "positive",
+            "股东回报",
+            f"分红 {safe_round(bonus)} 元/10股",
+            str(item.get("date") or ""),
+            "分红",
+            "",
+            str(item.get("plan") or ""),
+        )
+
+    for item in (external.get("block_trades") or [])[:3]:
+        premium = to_float(item.get("premium_pct"))
+        if premium is None:
+            sentiment = "watch"
+        elif premium <= -8:
+            sentiment = "risk"
+        elif premium >= 5:
+            sentiment = "positive"
+        else:
+            sentiment = "watch"
+        add_item(
+            sentiment,
+            "大宗交易",
+            f"大宗交易折溢价 {safe_round(premium) if premium is not None else '-'}%",
+            str(item.get("date") or ""),
+            "大宗交易",
+            "",
+            f"买方 {item.get('buyer') or '-'}；卖方 {item.get('seller') or '-'}",
+        )
+
+    margin_rows = external.get("margin") or []
+    if len(margin_rows) >= 2:
+        latest = margin_rows[0]
+        previous = margin_rows[1]
+        latest_balance = to_float(latest.get("margin_balance"))
+        previous_balance = to_float(previous.get("margin_balance"))
+        if latest_balance is not None and previous_balance:
+            change_pct = (latest_balance / previous_balance - 1) * 100
+            sentiment = "risk" if change_pct <= -8 else "positive" if change_pct >= 8 else "watch"
+            add_item(
+                sentiment,
+                "融资融券",
+                f"融资余额环比 {safe_round(change_pct)}%",
+                str(latest.get("date") or ""),
+                "融资融券",
+                "",
+                f"融资余额 {safe_round(latest_balance / 100000000)} 亿",
+            )
+
+    for item in (external.get("news") or [])[:5]:
+        title = str(item.get("title") or "")
+        content = str(item.get("content") or "")
+        if company_name and company_name not in title:
+            continue
+        matched = classify_qualitative_title(f"{title} {content}")
+        if matched:
+            sentiment, category = matched
+        else:
+            sentiment, category = "watch", "新闻线索"
+        add_item(
+            sentiment,
+            category,
+            title,
+            str(item.get("date") or ""),
+            str(item.get("source") or "新闻"),
+            str(item.get("url") or ""),
+            content[:160],
+        )
+
+    sentiment_order = {"risk": 0, "watch": 1, "positive": 2}
+    items = sorted(items, key=lambda item: (sentiment_order.get(item.get("sentiment"), 9), item.get("date") or ""), reverse=False)
+    counts = {
+        "risk": sum(1 for item in items if item.get("sentiment") == "risk"),
+        "watch": sum(1 for item in items if item.get("sentiment") == "watch"),
+        "positive": sum(1 for item in items if item.get("sentiment") == "positive"),
+    }
+    return {
+        "items": items[:30],
+        "counts": counts,
+        "total": len(items),
+        "summary": f"公告/事件材料 {len(items)} 条：风险 {counts['risk']}，观察 {counts['watch']}，正向 {counts['positive']}。",
+    }
+
+
+def build_event_research_bundle(code: str, research: dict[str, Any]) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    external = dict(research.get("external") or {})
+    if not external.get("announcements"):
+        result = cached_call(normalized, "announcements", lambda: cninfo_announcements(normalized, 20))
+        if result.get("ok"):
+            external["announcements"] = result.get("data") or []
+    if not external.get("dividends"):
+        result = cached_call(normalized, "dividends", lambda: dividend_history(normalized, 8))
+        if result.get("ok"):
+            external["dividends"] = result.get("data") or []
+    if not external.get("holders"):
+        result = cached_call(normalized, "holders", lambda: holder_num_change(normalized, 8))
+        if result.get("ok"):
+            external["holders"] = result.get("data") or []
+    if not external.get("lockup"):
+        result = cached_call(normalized, "lockup", lambda: lockup_expiry(normalized, 120))
+        if result.get("ok"):
+            external["lockup"] = result.get("data") or {"history": [], "upcoming": []}
+    if not external.get("news"):
+        result = cached_call(normalized, "news", lambda: eastmoney_stock_news(normalized, 12))
+        if result.get("ok"):
+            external["news"] = result.get("data") or []
+    if not external.get("margin"):
+        result = cached_call(normalized, "margin", lambda: margin_trading(normalized, 20))
+        if result.get("ok"):
+            external["margin"] = result.get("data") or []
+    if not external.get("block_trades"):
+        result = cached_call(normalized, "block_trades", lambda: block_trades(normalized, 20))
+        if result.get("ok"):
+            external["block_trades"] = result.get("data") or []
+    qualitative = build_qualitative_evidence(external)
+    return {"quote": research.get("quote") or {}, "external": external, "qualitative_evidence": qualitative}
 
 
 def annual_period_label(records: list[dict[str, Any]], max_years: int = 4) -> str:
@@ -3043,6 +3850,9 @@ class ResearchBundle:
                 "holders": extended.get("holders") or [],
                 "lockup": extended.get("lockup") or {"history": [], "upcoming": []},
                 "announcements": extended.get("announcements") or [],
+                "news": extended.get("news") or [],
+                "margin": extended.get("margin") or [],
+                "block_trades": extended.get("block_trades") or [],
             },
             "qualitative_evidence": qualitative,
             "data_status": status,
@@ -3086,6 +3896,9 @@ def data_dates(
     holders = extended.get("holders") or []
     lockup = extended.get("lockup") or {}
     pe_history = extended.get("pe_history") or []
+    news = extended.get("news") or []
+    margin = extended.get("margin") or []
+    block_trades_data = extended.get("block_trades") or []
     return {
         "quote_as_of": quote.get("as_of"),
         "income_statement": income_statement[0].get("report_date") if income_statement else None,
@@ -3097,6 +3910,9 @@ def data_dates(
         "latest_holder": holders[0].get("date") if holders else None,
         "latest_lockup": (lockup.get("history") or [{}])[0].get("date") if lockup.get("history") else None,
         "latest_pe_history": pe_history[0].get("date") if pe_history else None,
+        "latest_news": news[0].get("date") if news else None,
+        "latest_margin": margin[0].get("date") if margin else None,
+        "latest_block_trade": block_trades_data[0].get("date") if block_trades_data else None,
     }
 
 
@@ -3359,13 +4175,13 @@ def ai_http_error_message(status: int, body: str) -> str:
     return f"AI 接口请求失败：OpenAI 返回 {status}。{detail}"
 
 
-def call_ai_chat(payload: dict[str, Any]) -> dict[str, Any]:
+def call_ai_messages(messages: list[dict[str, str]], *, timeout: int = 45) -> dict[str, Any]:
     config = ai_config()
     if not config["configured"]:
         raise RuntimeError("未配置 AI_API_KEY。请先在环境变量中配置 AI_API_KEY；如使用非 OpenAI 兼容服务，再配置 AI_BASE_URL 和 AI_MODEL。")
     body = {
         "model": config["model"],
-        "messages": ai_explanation_prompt(payload),
+        "messages": messages,
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
     }
@@ -3378,7 +4194,7 @@ def call_ai_chat(payload: dict[str, Any]) -> dict[str, Any]:
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
     )
     try:
-        with urllib.request.urlopen(request, timeout=45) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             text = response.read().decode("utf-8", errors="ignore")
     except urllib.error.HTTPError as exc:
         error_body = exc.read().decode("utf-8", errors="ignore")
@@ -3392,6 +4208,616 @@ def call_ai_chat(payload: dict[str, Any]) -> dict[str, Any]:
     if not content:
         raise RuntimeError("AI 接口未返回有效内容")
     return parse_ai_json(content)
+
+
+def call_ai_chat(payload: dict[str, Any]) -> dict[str, Any]:
+    return call_ai_messages(ai_explanation_prompt(payload), timeout=45)
+
+
+def event_evidence_categories(item: dict[str, Any]) -> list[str]:
+    text = f"{item.get('category') or ''} {item.get('title') or ''} {item.get('detail') or ''}"
+    categories: set[str] = set()
+    if any(token in text for token in ["分红", "回购", "股权激励", "资本开支", "并购", "对外投资", "股东回报", "董事会", "高管", "薪酬", "治理"]):
+        categories.add("management")
+    if any(token in text for token in ["诉讼", "处罚", "监管", "问询", "担保", "质押", "减持", "解禁", "违约", "立案", "风险", "大宗交易", "融资融券", "融券"]):
+        categories.add("risk")
+    if any(token in text for token in ["股东户数", "筹码", "订单", "合同", "产能", "渠道", "库存", "销售", "客户", "供应商", "融资余额", "新闻线索"]):
+        categories.add("execution")
+    if any(token in text for token in ["行业", "价格", "需求", "竞争", "政策", "市场"]):
+        categories.add("industry")
+    if any(token in text for token in ["品牌", "专利", "技术", "资源", "牌照", "定价权", "市占率", "核心竞争力"]):
+        categories.add("moat")
+    if item.get("sentiment") == "risk":
+        categories.add("risk")
+    return sorted(categories)
+
+
+def coverage_level_with_events(item: dict[str, Any]) -> str:
+    total = int(item.get("total") or 0)
+    annual_count = int(item.get("annual") or 0)
+    research_count = int(item.get("research") or 0)
+    source_count = int(item.get("source_count") or 0)
+    event_count = int(item.get("event") or 0)
+    base = evidence_coverage_level(total, annual_count, research_count, source_count)
+    if base == "充足":
+        return base
+    if event_count >= 4 and total >= 12 and source_count >= 3:
+        return "充足"
+    if base in ("不足", "偏少") and (event_count >= 2 or total >= 8) and source_count >= 2:
+        return "一般"
+    return base
+
+
+def coverage_strength_floor(item: dict[str, Any]) -> int:
+    level = item.get("level")
+    floor_by_level = {"充足": 4, "一般": 3, "偏少": 2, "不足": 1}
+    floor = floor_by_level.get(str(level), 1)
+    event_count = int(item.get("event") or 0)
+    total = int(item.get("total") or 0)
+    source_count = int(item.get("source_count") or 0)
+    if event_count >= 4 and total >= 12 and source_count >= 3:
+        floor = max(floor, 4)
+    elif event_count >= 2 and source_count >= 2:
+        floor = max(floor, 3)
+    return min(floor, 5)
+
+
+def merge_event_coverage(coverage: dict[str, Any], event_materials: dict[str, Any] | None) -> dict[str, Any]:
+    merged = {key: dict(value or {}) for key, value in coverage.items()}
+    source_sets: dict[str, set[str]] = {key: set() for key in merged}
+    for item in (event_materials or {}).get("items") or []:
+        event_categories = event_evidence_categories(item)
+        if not event_categories:
+            continue
+        for category_id in event_categories:
+            if category_id not in merged:
+                continue
+            bucket = merged[category_id]
+            bucket["event"] = int(bucket.get("event") or 0) + 1
+            bucket["total"] = int(bucket.get("total") or 0) + 1
+            source_sets[category_id].add(str(item.get("source") or "事件材料"))
+    for category_id, bucket in merged.items():
+        if source_sets.get(category_id):
+            bucket["source_count"] = int(bucket.get("source_count") or 0) + len(source_sets[category_id])
+        else:
+            bucket["event"] = int(bucket.get("event") or 0)
+        bucket["level"] = coverage_level_with_events(bucket)
+        bucket["strength_floor"] = coverage_strength_floor(bucket)
+    return merged
+
+
+def ai_evidence_payload(documents: dict[str, Any], *, event_materials: dict[str, Any] | None = None, per_category: int = 20) -> dict[str, Any]:
+    summary = documents.get("summary") or {}
+    evidence_summary = documents.get("evidence_summary") or {}
+    labels = evidence_summary.get("labels") or {}
+    coverage = merge_event_coverage(evidence_summary.get("coverage") or {}, event_materials)
+    examples: dict[str, list[dict[str, Any]]] = evidence_summary.get("examples") or {}
+    candidates: list[dict[str, Any]] = []
+    annual_topics: list[dict[str, Any]] = []
+    research_topics: list[dict[str, Any]] = []
+    for doc in documents.get("documents") or []:
+        if doc.get("kind") == "annual_report":
+            for topic in doc.get("annual_topics") or []:
+                snippets = topic.get("snippets") or []
+                annual_topics.append(
+                    {
+                        "id": topic.get("id"),
+                        "name": topic.get("name"),
+                        "coverage": topic.get("coverage"),
+                        "hit_count": topic.get("hit_count"),
+                        "snippets": [
+                            {
+                                "keyword": snippet.get("keyword"),
+                                "snippet": snippet.get("snippet"),
+                            }
+                            for snippet in snippets[:4]
+                        ],
+                    }
+                )
+        elif doc.get("kind") == "research_report":
+            for topic in doc.get("research_topics") or []:
+                snippets = topic.get("snippets") or []
+                if not snippets:
+                    continue
+                research_topics.append(
+                    {
+                        "document_title": doc.get("title"),
+                        "document_date": doc.get("date"),
+                        "source": doc.get("source"),
+                        "id": topic.get("id"),
+                        "name": topic.get("name"),
+                        "coverage": topic.get("coverage"),
+                        "hit_count": topic.get("hit_count"),
+                        "snippets": [
+                            {
+                                "keyword": snippet.get("keyword"),
+                                "snippet": snippet.get("snippet"),
+                            }
+                            for snippet in snippets[:3]
+                        ],
+                    }
+                )
+    for category_id, label in labels.items():
+        for item in (examples.get(category_id) or [])[:per_category]:
+            candidates.append(
+                {
+                    "category": category_id,
+                    "category_name": label,
+                    "document_kind": item.get("document_kind"),
+                    "document_title": item.get("document_title"),
+                    "document_date": item.get("document_date"),
+                    "section_name": item.get("section_name"),
+                    "keyword": item.get("keyword"),
+                    "snippet": item.get("snippet"),
+                }
+            )
+    return {
+        "code": documents.get("code"),
+        "document_summary": {
+            "total": summary.get("total"),
+            "text_ready": summary.get("text_ready"),
+            "annual_reports": summary.get("annual_reports"),
+            "research_reports": summary.get("research_reports"),
+            "announcement_reports": summary.get("announcement_reports"),
+            "sections": summary.get("sections"),
+            "candidate_evidence": summary.get("evidence"),
+        },
+        "categories": labels,
+        "coverage": coverage,
+        "annual_topics": annual_topics,
+        "research_topic_summary": documents.get("research_topic_summary") or {},
+        "research_topics": research_topics[:40],
+        "event_materials": event_materials or {"items": [], "counts": {}, "total": 0},
+        "candidates": candidates,
+    }
+
+
+def ai_evidence_review_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
+    system = (
+        "你是公司研究平台的证据审稿助手。你的任务不是给投资建议，也不是修改财务规则分，"
+        "而是审查候选证据是否真的能支持后续主观评分。只能依据输入候选证据判断，"
+        "不要补充输入之外的事实。输出必须是严格 JSON，不要使用 Markdown。"
+    )
+    user = {
+        "task": "请清洗并分级候选证据。",
+        "output_schema": {
+            "overall": "一句话说明证据质量，80字以内",
+            "categories": [
+                {
+                    "id": "类别id",
+                    "name": "类别名",
+                    "evidence_strength": "1-5整数，表示该类别证据对后续主观评分的可用程度",
+                    "conclusion": "一句话说明这类证据目前支持什么判断",
+                    "positive": ["正面有效证据摘要，最多3条"],
+                    "negative": ["负面有效证据摘要，最多3条"],
+                    "neutral": ["中性或背景证据摘要，最多2条"],
+                    "noise": ["误召回或信息量低的证据说明，最多2条"],
+                    "selected_evidence": [
+                        {
+                            "snippet": "原候选证据中的关键片段，不要改写成长文",
+                            "direction": "positive/negative/neutral/noise",
+                            "importance": "1-5整数",
+                            "reason": "为什么保留或剔除"
+                        }
+                    ],
+                }
+            ],
+            "watch_points": ["仍需补充核验的问题，最多5条"],
+        },
+        "rules": [
+            "证据强度不是公司质量分，只代表材料是否足够支持判断。",
+            "必须参考 payload.coverage。覆盖度为“不足”或“偏少”的类别，除非证据质量非常明确，否则 evidence_strength 不应超过3。",
+            "必须优先参考 payload.annual_topics 中的年报事实；年报专题能直接支持判断时，优先级高于研报观点。",
+            "payload.research_topics 是研报精读结果，用来识别外部观点、盈利预测、风险假设、催化剂和多篇研报共识。",
+            "payload.event_materials 是公告、分红、股东户数、解禁等事件材料；非财务风险和资本配置判断必须优先检查这些事件。",
+            "如果 candidates 中存在 document_kind=announcement 的公告原文证据，优先级高于 event_materials 中的标题级线索。",
+            "新增事件材料只增加材料覆盖，不应反向惩罚 evidence_strength；如果事件材料只是中性或普通事项，可以说明结论有限，但不要因此下调材料强度。",
+            "出现风险词不等于负面，必须结合片段含义判断。",
+            "券商研报观点可以作为参考，但年报事实优先。",
+            "多来源一致的事实或判断，重要性高于单一研报观点。",
+            "广告式、模板式、缺少具体事实的片段应标为 noise 或 neutral。",
+            "不得在 conclusion 或 reason 中新增候选证据没有出现的具体事件，例如回购、处罚、诉讼、减持、质押、担保、问询等。",
+            "如果某类证据不足，evidence_strength 给低分，并说明缺口。",
+        ],
+        "payload": payload,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+    ]
+
+
+def bounded_int(value: Any, default: int, low: int, high: int) -> int:
+    try:
+        parsed = int(value)
+    except Exception:
+        parsed = default
+    return max(low, min(high, parsed))
+
+
+MATERIAL_EVENT_GUARD_KEYWORDS = [
+    "回购",
+    "处罚",
+    "诉讼",
+    "仲裁",
+    "减持",
+    "增持",
+    "质押",
+    "解禁",
+    "关联交易",
+    "担保",
+    "股权激励",
+    "员工持股",
+    "并购",
+    "收购",
+    "问询",
+    "立案",
+    "融资",
+    "融券",
+    "大宗交易",
+    "ESG",
+    "提价",
+]
+
+
+def support_text_by_category(payload: dict[str, Any]) -> dict[str, str]:
+    support: dict[str, list[str]] = {str(category_id): [] for category_id in (payload.get("categories") or {})}
+    for item in payload.get("candidates") or []:
+        category_id = str(item.get("category") or "")
+        if category_id in support:
+            support[category_id].append(
+                " ".join(
+                    str(item.get(key) or "")
+                    for key in ["document_title", "section_name", "keyword", "snippet"]
+                )
+            )
+    for item in (payload.get("event_materials") or {}).get("items") or []:
+        event_categories = event_evidence_categories(item)
+        text = " ".join(str(item.get(key) or "") for key in ["category", "title", "detail", "source"])
+        for category_id in event_categories:
+            if category_id in support:
+                support[category_id].append(text)
+    return {category_id: "\n".join(parts) for category_id, parts in support.items()}
+
+
+def unsupported_guard_keywords(text: str, support_text: str) -> list[str]:
+    unsupported = [keyword for keyword in MATERIAL_EVENT_GUARD_KEYWORDS if keyword in text and keyword not in support_text]
+    if "回购" in text:
+        valid_buyback_support = any(phrase in support_text for phrase in ["回购完成", "完成回购", "实施回购", "回购股份方案", "股份回购", "回购注销", "已回购"])
+        weak_buyback_only = "回购专用证券账户" in support_text and not valid_buyback_support
+        if weak_buyback_only or not valid_buyback_support:
+            unsupported.append("回购")
+    return sorted(set(unsupported))
+
+
+def strip_unsupported_event_claims(text: str, support_text: str, fallback: str) -> str:
+    value = str(text or "")
+    unsupported = unsupported_guard_keywords(value, support_text)
+    if not unsupported:
+        return value[:180]
+    pieces = re.split(r"(?<=[。；;])", value)
+    kept = [piece for piece in pieces if piece.strip() and not any(keyword in piece for keyword in unsupported)]
+    cleaned = "".join(kept).strip()
+    return (cleaned or fallback)[:180]
+
+
+def normalize_ai_evidence_review(raw: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+    labels = payload.get("categories") or {}
+    coverage = payload.get("coverage") or {}
+    support_by_category = support_text_by_category(payload)
+    raw_categories = raw.get("categories") if isinstance(raw.get("categories"), list) else []
+    by_id = {
+        str(item.get("id")): item
+        for item in raw_categories
+        if isinstance(item, dict) and item.get("id")
+    }
+    categories: list[dict[str, Any]] = []
+    for category_id, name in labels.items():
+        item = by_id.get(str(category_id), {})
+        coverage_item = coverage.get(category_id) or {}
+        support_text = support_by_category.get(str(category_id), "")
+        ai_strength = bounded_int(item.get("evidence_strength"), 1, 1, 5)
+        strength_floor = bounded_int(coverage_item.get("strength_floor"), 1, 1, 5)
+        strength = max(ai_strength, strength_floor)
+        selected = item.get("selected_evidence") if isinstance(item.get("selected_evidence"), list) else []
+        conclusion = strip_unsupported_event_claims(
+            str(item.get("conclusion") or ""),
+            support_text,
+            "当前材料覆盖已整理，具体事项以下方证据片段为准。",
+        )
+        categories.append(
+            {
+                "id": category_id,
+                "name": item.get("name") or name,
+                "coverage": coverage_item,
+                "evidence_strength": strength,
+                "ai_evidence_strength": ai_strength,
+                "strength_floor": strength_floor,
+                "conclusion": conclusion or "证据不足，需人工复核",
+                "positive": [str(x)[:160] for x in (item.get("positive") or [])[:3]],
+                "negative": [str(x)[:160] for x in (item.get("negative") or [])[:3]],
+                "neutral": [str(x)[:160] for x in (item.get("neutral") or [])[:2]],
+                "noise": [str(x)[:160] for x in (item.get("noise") or [])[:2]],
+                "selected_evidence": [
+                    {
+                        "snippet": str(ev.get("snippet") or "")[:260],
+                        "direction": ev.get("direction") if ev.get("direction") in ("positive", "negative", "neutral", "noise") else "neutral",
+                        "importance": bounded_int(ev.get("importance"), 1, 1, 5),
+                        "reason": strip_unsupported_event_claims(
+                            str(ev.get("reason") or ""),
+                            support_text,
+                            str(ev.get("snippet") or "")[:140],
+                        ),
+                    }
+                    for ev in selected[:5]
+                    if isinstance(ev, dict)
+                ],
+            }
+        )
+    return {
+        "overall": str(raw.get("overall") or "AI 已完成候选证据清洗。")[:220],
+        "categories": categories,
+        "watch_points": [str(x)[:160] for x in (raw.get("watch_points") or [])[:5]],
+    }
+
+
+SUBJECTIVE_SCORE_WEIGHTS = {
+    "moat": 0.30,
+    "industry": 0.20,
+    "management": 0.20,
+    "execution": 0.20,
+    "risk": 0.10,
+}
+
+
+def subjective_score_prompt(payload: dict[str, Any], evidence_review: dict[str, Any] | None) -> list[dict[str, str]]:
+    system = (
+        "你是公司研究平台的主观评分助手。你的任务是基于已提取的年报、研报、公告和事件证据，"
+        "对公司进行非财务规则之外的主观质量评分。只能使用输入材料，不要补充外部事实。"
+        "输出必须是严格 JSON，不要使用 Markdown。"
+    )
+    user = {
+        "task": "请基于证据对五类主观维度进行 10 分制评分。",
+        "scoring_scale": {
+            "10": "非常强，证据充分且正面一致",
+            "8": "较强，主要证据正面，存在少量需要跟踪的问题",
+            "6": "中性偏好，有一定支撑但优势不够突出",
+            "4": "偏弱，证据有限或正负混杂",
+            "2": "明显较弱，存在重要负面证据或材料严重不足",
+        },
+        "categories": [
+            {"id": "moat", "name": "真实护城河", "meaning": "品牌、定价权、渠道、规模、技术、客户粘性等是否形成长期优势"},
+            {"id": "industry", "name": "行业格局与空间", "meaning": "行业需求、竞争烈度、价格环境、政策和长期空间"},
+            {"id": "management", "name": "管理层与资本配置", "meaning": "治理、分红回购、激励、战略执行和资本开支质量"},
+            {"id": "execution", "name": "业务质量与执行", "meaning": "产品、渠道、库存、订单、运营效率和经营落地能力"},
+            {"id": "risk", "name": "非财务风险", "meaning": "10 分表示风险低；诉讼、处罚、质押、减持、问询、负面新闻等越多分越低"},
+        ],
+        "output_schema": {
+            "overall_score": "1-10数字，可带1位小数",
+            "rating": "优秀/良好/中性/偏弱/高风险",
+            "summary": "80字以内总结",
+            "categories": [
+                {
+                    "id": "类别id",
+                    "name": "类别名",
+                    "score": "1-10整数",
+                    "confidence": "高/中/低",
+                    "reason": "一句话解释分数，必须基于证据",
+                    "positive": ["正面依据，最多2条"],
+                    "negative": ["负面或扣分依据，最多2条"],
+                    "missing": ["缺口，最多2条"],
+                }
+            ],
+            "watch_points": ["后续需要跟踪的问题，最多5条"],
+        },
+        "rules": [
+            "这是主观质量评分，不是财务规则分，也不是投资建议。",
+            "五类分数均为高分更好；risk 维度也一样，10 表示非财务风险低。",
+            "必须参考 evidence_review.categories 中的证据强度和结论；证据强度低时可以给中性分，但置信度必须降低。",
+            "不得因为材料多就自动高分，分数取决于材料方向和结论支撑力。",
+            "不得新增输入材料没有出现的具体事件，例如回购、处罚、诉讼、减持、质押、担保、问询等。",
+            "如果没有具体负面事件，risk 维度不能因为泛泛风险提示给极低分；应给中性或偏高，并说明仍需跟踪。",
+            "整体分按权重理解：真实护城河30%，行业20%，管理层20%，业务执行20%，非财务风险10%。",
+        ],
+        "evidence_review": evidence_review or {},
+        "payload": payload,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+    ]
+
+
+def subjective_rating(score: float | None) -> str:
+    if score is None:
+        return "待评分"
+    if score >= 8.5:
+        return "优秀"
+    if score >= 7:
+        return "良好"
+    if score >= 5.5:
+        return "中性"
+    if score >= 4:
+        return "偏弱"
+    return "高风险"
+
+
+def normalize_subjective_score(raw: dict[str, Any], payload: dict[str, Any], evidence_review: dict[str, Any] | None) -> dict[str, Any]:
+    labels = payload.get("categories") or {}
+    coverage = payload.get("coverage") or {}
+    support_by_category = support_text_by_category(payload)
+    review_by_id = {
+        str(item.get("id")): item
+        for item in ((evidence_review or {}).get("categories") or [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    raw_categories = raw.get("categories") if isinstance(raw.get("categories"), list) else []
+    raw_by_id = {
+        str(item.get("id")): item
+        for item in raw_categories
+        if isinstance(item, dict) and item.get("id")
+    }
+    categories: list[dict[str, Any]] = []
+    weighted_total = 0.0
+    weight_sum = 0.0
+    for category_id, name in labels.items():
+        raw_item = raw_by_id.get(str(category_id), {})
+        coverage_item = coverage.get(category_id) or {}
+        review_item = review_by_id.get(str(category_id), {})
+        score = bounded_int(raw_item.get("score"), 5, 1, 10)
+        confidence = str(raw_item.get("confidence") or "").strip()
+        if confidence not in ("高", "中", "低"):
+            confidence = "高" if (coverage_item.get("level") == "充足" and int(review_item.get("evidence_strength") or 0) >= 4) else "中" if coverage_item.get("level") in ("充足", "一般") else "低"
+        support_text = support_by_category.get(str(category_id), "")
+        reason = strip_unsupported_event_claims(
+            str(raw_item.get("reason") or review_item.get("conclusion") or ""),
+            support_text,
+            "当前主观判断以下方证据片段为准。",
+        )
+        categories.append(
+            {
+                "id": category_id,
+                "name": raw_item.get("name") or name,
+                "score": score,
+                "confidence": confidence,
+                "weight": SUBJECTIVE_SCORE_WEIGHTS.get(category_id, 0),
+                "coverage": coverage_item,
+                "evidence_strength": review_item.get("evidence_strength"),
+                "reason": reason or "证据不足，需人工复核。",
+                "positive": [
+                    strip_unsupported_event_claims(str(x), support_text, "")[:160]
+                    for x in (raw_item.get("positive") or [])[:2]
+                    if strip_unsupported_event_claims(str(x), support_text, "")
+                ],
+                "negative": [
+                    strip_unsupported_event_claims(str(x), support_text, "")[:160]
+                    for x in (raw_item.get("negative") or [])[:2]
+                    if strip_unsupported_event_claims(str(x), support_text, "")
+                ],
+                "missing": [str(x)[:120] for x in (raw_item.get("missing") or [])[:2]],
+            }
+        )
+        weight = SUBJECTIVE_SCORE_WEIGHTS.get(category_id, 0)
+        weighted_total += score * weight
+        weight_sum += weight
+    overall = round(weighted_total / weight_sum, 1) if weight_sum else None
+    return {
+        "overall_score": overall,
+        "rating": subjective_rating(overall),
+        "summary": str(raw.get("summary") or "")[:120],
+        "categories": categories,
+        "watch_points": [str(x)[:160] for x in (raw.get("watch_points") or [])[:5]],
+        "weights": SUBJECTIVE_SCORE_WEIGHTS,
+    }
+
+
+def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    documents = build_document_texts(normalized)
+    research = build_research(normalized, schedule_updates=False)
+    event_materials = build_event_materials(build_event_research_bundle(normalized, research))
+    payload = ai_evidence_payload(documents, event_materials=event_materials)
+    evidence_review_result = build_ai_evidence_review(normalized, force=False)
+    evidence_review = evidence_review_result.get("review") or {}
+    signature = ai_payload_signature({"payload": payload, "evidence_review": evidence_review, "weights": SUBJECTIVE_SCORE_WEIGHTS})
+    cached = read_cache(normalized, "ai_subjective_score", allow_stale=False)
+    if cached is not None and not force:
+        data = cached.get("data") or {}
+        if data.get("signature") == signature:
+            return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
+
+    config = ai_config()
+    if not config["configured"]:
+        return {
+            "code": normalized,
+            "configured": False,
+            "cached": False,
+            "as_of": None,
+            "model": config["model"],
+            "message": "未配置 AI_API_KEY。配置后可生成 AI 主观评分。",
+            "signature": signature,
+            "score": None,
+        }
+    raw = call_ai_messages(subjective_score_prompt(payload, evidence_review), timeout=75)
+    score = normalize_subjective_score(raw, payload, evidence_review)
+    result = {
+        "code": normalized,
+        "configured": True,
+        "cached": False,
+        "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "model": config["model"],
+        "signature": signature,
+        "payload_summary": {
+            "candidate_count": len(payload.get("candidates") or []),
+            "event_count": event_materials.get("total") or 0,
+            "document_summary": payload.get("document_summary") or {},
+        },
+        "score": score,
+    }
+    write_cache(normalized, "ai_subjective_score", result)
+    return result
+
+
+def build_ai_evidence_review(code: str, *, force: bool = False) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    documents = build_document_texts(normalized)
+    research = build_research(normalized, schedule_updates=False)
+    event_materials = build_event_materials(build_event_research_bundle(normalized, research))
+    payload = ai_evidence_payload(documents, event_materials=event_materials)
+    signature = ai_payload_signature(payload)
+    cached = read_cache(normalized, "ai_evidence_review", allow_stale=False)
+    if cached is not None and not force:
+        data = cached.get("data") or {}
+        if data.get("signature") == signature:
+            return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
+
+    config = ai_config()
+    if not config["configured"]:
+        return {
+            "code": normalized,
+            "configured": False,
+            "cached": False,
+            "as_of": None,
+            "model": config["model"],
+            "message": "未配置 AI_API_KEY。配置后可进行 AI 证据精筛。",
+            "signature": signature,
+            "review": None,
+        }
+    if not payload.get("candidates"):
+        return {
+            "code": normalized,
+            "configured": True,
+            "cached": False,
+            "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "model": config["model"],
+            "message": "当前没有可供 AI 精筛的候选证据。",
+            "signature": signature,
+            "review": {
+                "overall": "候选证据不足，暂不能进行证据精筛。",
+                "categories": [],
+                "watch_points": ["需要先成功提取年报或研报正文。"],
+            },
+        }
+
+    raw = call_ai_messages(ai_evidence_review_prompt(payload), timeout=75)
+    review = normalize_ai_evidence_review(raw, payload)
+    result = {
+        "code": normalized,
+        "configured": True,
+        "cached": False,
+        "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "model": config["model"],
+        "signature": signature,
+        "payload_summary": {
+            "candidate_count": len(payload.get("candidates") or []),
+            "event_count": event_materials.get("total") or 0,
+            "document_summary": payload.get("document_summary") or {},
+        },
+        "event_materials": event_materials,
+        "review": review,
+    }
+    write_cache(normalized, "ai_evidence_review", result)
+    return result
 
 
 def build_ai_explanation(code: str, *, force: bool = False) -> dict[str, Any]:
@@ -3444,7 +4870,19 @@ def build_research(code: str, *, schedule_updates: bool = True) -> dict[str, Any
 
     extended_results = [
         result_map[name]
-        for name in ("pe_history", "company", "concepts", "reports", "dividends", "holders", "lockup", "announcements")
+        for name in (
+            "pe_history",
+            "company",
+            "concepts",
+            "reports",
+            "dividends",
+            "holders",
+            "lockup",
+            "announcements",
+            "news",
+            "margin",
+            "block_trades",
+        )
     ]
     extended_results = [result_map[name] for name in ("quote", "income_statement", "balance_sheet", "cash_flow")] + extended_results
 
