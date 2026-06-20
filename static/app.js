@@ -20,6 +20,8 @@ const el = {
   totalScore: document.querySelector("#total-score"),
   conclusion: document.querySelector("#conclusion"),
   scoreGrid: document.querySelector("#score-grid"),
+  riskAlertPanel: document.querySelector("#risk-alert-panel"),
+  riskAlertList: document.querySelector("#risk-alert-list"),
   aiExplainButton: document.querySelector("#ai-explain-button"),
   aiExplainMeta: document.querySelector("#ai-explain-meta"),
   aiExplainContent: document.querySelector("#ai-explain-content"),
@@ -156,7 +158,7 @@ function renderAiDetail(module) {
 }
 
 function renderScoreCards(scores) {
-  const visibleScores = (scores || []).filter((card) => card.id !== "ai_subjective");
+  const visibleScores = (scores || []).filter((card) => card.id !== "ai_subjective" && card.id !== "risk");
   currentScores = visibleScores;
   el.scoreGrid.innerHTML = visibleScores
     .map((card) => {
@@ -197,6 +199,79 @@ function renderScoreCards(scores) {
       `;
     })
     .join("");
+}
+
+function riskMetricNumber(metric) {
+  if (!metric || typeof metric !== "object") return null;
+  const value = metric.value;
+  if (value === null || value === undefined || value === "" || Number.isNaN(Number(value))) return null;
+  return Number(value);
+}
+
+function metricRawSource(metric) {
+  return metric && typeof metric === "object" && metric.source ? String(metric.source) : "";
+}
+
+function renderRiskAlertPanel(data) {
+  if (!el.riskAlertPanel || !el.riskAlertList) return;
+  const riskCard = (data.scores || []).find((card) => card.id === "risk") || {};
+  const riskAlert = data.risk_alert || {};
+  const metrics = riskCard.metrics || {};
+  const qualitativeItems = data.qualitative_evidence?.items || [];
+  const alerts = [];
+
+  (riskAlert.reasons || []).slice(0, 4).forEach((reason) => {
+    alerts.push({ level: "risk", title: reason, meta: "规则红线" });
+  });
+
+  const lockup = metrics["未来解禁批次"];
+  const lockupCount = riskMetricNumber(lockup);
+  if (lockupCount && lockupCount > 0) {
+    alerts.push({ level: "risk", title: `未来 120 天有 ${n(lockupCount, 0)} 批解禁`, meta: metricRawSource(lockup) || "解禁事件" });
+  }
+
+  const holders = metrics["股东户数环比"];
+  const holderChange = riskMetricNumber(holders);
+  if (holderChange !== null && holderChange >= 10) {
+    alerts.push({ level: "risk", title: `股东户数环比上升 ${pct(holderChange)}`, meta: metricRawSource(holders) || "股东户数" });
+  }
+
+  qualitativeItems
+    .filter((item) => item.sentiment === "risk")
+    .slice(0, 2)
+    .forEach((item) => {
+      alerts.push({
+        level: "watch",
+        title: item.title || "定性风险线索",
+        meta: [item.date, item.category, item.source].filter(Boolean).join(" · "),
+      });
+    });
+
+  const uniqueAlerts = [];
+  const seen = new Set();
+  alerts.forEach((item) => {
+    const key = `${item.level}:${item.title}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    uniqueAlerts.push(item);
+  });
+
+  const level = riskAlert.level || "待确认";
+  const hasRisk = uniqueAlerts.length > 0 && level !== "暂无明显红线";
+  el.riskAlertPanel.className = `panel risk-alert-panel ${hasRisk ? "has-risk" : "clear"}`;
+  el.riskAlertList.innerHTML = hasRisk
+    ? uniqueAlerts
+        .slice(0, 6)
+        .map(
+          (item) => `
+            <div class="risk-alert-item ${item.level}">
+              <strong>${escapeHtml(item.title)}</strong>
+              <span>${escapeHtml(item.meta || "待复核")}</span>
+            </div>
+          `
+        )
+        .join("")
+    : `<div class="risk-alert-item clear"><strong>暂无明显红线</strong><span>未发现需要单独提示的解禁、股东户数或规则红线信号</span></div>`;
 }
 
 function renderList(target, items, renderer, emptyText) {
@@ -849,6 +924,7 @@ function render(data) {
     .join(" · ");
 
   renderScoreCards(data.scores || []);
+  renderRiskAlertPanel(data);
   if (el.aiExplainMeta) el.aiExplainMeta.textContent = "生成后嵌入每个评分模块，不修改分数";
   if (el.aiExplainContent) el.aiExplainContent.innerHTML = `<p class="empty">尚未生成 AI 解读。点击后会把解释合并到各评分卡中。</p>`;
   if (documentState?.code === quote.code) {

@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>公司估值 V2</title>
+    <link rel="stylesheet" href="/static/modern.css?v=20260620-v2" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <div>
+          <span class="eyebrow">Valuation V2</span>
+          <h1>公司估值 V2</h1>
+        </div>
+        <nav class="nav">
+          <a href="/">数据页</a>
+          <a href="/calibration">校准页</a>
+        </nav>
+      </header>
+
+      <section class="query-band">
+        <form id="search-form" class="search">
+          <input id="stock-code" name="code" inputmode="numeric" maxlength="6" value="600519" aria-label="股票代码" />
+          <button type="submit">查询</button>
+        </form>
+        <div class="actions">
+          <button id="ai-button" type="button">生成 V2 AI 评分</button>
+        </div>
+        <p id="status" class="status">输入股票代码查看 V2 评分</p>
+      </section>
+
+      <section id="result" class="workspace" hidden>
+        <section class="hero">
+          <div class="identity">
+            <span id="stock-code-label"></span>
+            <h2 id="stock-name"></h2>
+            <p id="company-meta"></p>
+          </div>
+          <div class="score-summary">
+            <span>V2 总评分</span>
+            <strong id="total-score"></strong>
+            <p id="conclusion"></p>
+          </div>
+          <div class="quote-summary">
+            <div>
+              <span>现价</span>
+              <strong id="stock-price"></strong>
+            </div>
+            <div>
+              <span>涨跌</span>
+              <strong id="stock-change"></strong>
+            </div>
+            <div>
+              <span>评分版本</span>
+              <strong id="rubric-version"></strong>
+            </div>
+          </div>
+        </section>
+
+        <section class="insight-layout">
+          <div class="radar-panel">
+            <div class="section-head">
+              <div>
+                <h3>五维评分轮廓</h3>
+                <p>财务、护城河、增长、估值、稳健性</p>
+              </div>
+            </div>
+            <canvas id="radar-canvas" width="560" height="420" aria-label="V2 五维评分图"></canvas>
+          </div>
+
+          <div class="summary-panel">
+            <div class="section-head">
+              <div>
+                <h3>评分口径</h3>
+                <p id="ai-meta">默认展示规则底座，生成后合成 AI 证据分</p>
+              </div>
+            </div>
+            <div id="score-policy" class="policy-list"></div>
+          </div>
+        </section>
+
+        <section class="dimension-section">
+          <div class="section-head">
+            <div>
+              <h3>五个评分维度</h3>
+              <p>每个维度显示规则分、AI 分和最终分</p>
+            </div>
+          </div>
+          <div id="dimension-list" class="dimension-list"></div>
+        </section>
+
+        <section class="risk-panel">
+          <div class="section-head">
+            <div>
+              <h3>风险提示</h3>
+              <p>规则红线、事件线索、AI 风险判断统一放在最后</p>
+            </div>
+          </div>
+          <div id="risk-content" class="risk-content"></div>
+        </section>
+      </section>
+    </main>
+
+    <script src="/static/modern.js?v=20260620-v2"></script>
+  </body>
+</html>

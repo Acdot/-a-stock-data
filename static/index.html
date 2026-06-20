@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>公司研究工作台</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20260618-ai-review" />
+    <link rel="stylesheet" href="/static/styles.css?v=20260620-risk-alerts" />
   </head>
   <body>
     <main class="shell">
@@ -16,6 +16,7 @@
         </div>
         <div class="top-actions">
           <a class="nav-link" href="/calibration">迭代校准</a>
+          <a class="nav-link" href="/static/modern.html">新版面板</a>
           <form id="search-form" class="search">
             <input id="stock-code" name="code" inputmode="numeric" maxlength="6" value="600519" />
             <button type="submit">查询</button>
@@ -50,6 +51,16 @@
               <strong id="conclusion"></strong>
             </div>
           </div>
+        </section>
+
+        <section class="panel risk-alert-panel" id="risk-alert-panel">
+          <div class="panel-head">
+            <div>
+              <h3>风险红线与事件提示</h3>
+              <span>不计入总分，只提示需要复核的负面事件和红线信号</span>
+            </div>
+          </div>
+          <div id="risk-alert-list" class="risk-alert-list"></div>
         </section>
 
         <section class="panel ai-toolbar">
@@ -165,6 +176,6 @@
         </section>
       </section>
     </main>
-    <script src="/static/app.js?v=20260619-subjective-score"></script>
+    <script src="/static/app.js?v=20260620-risk-alerts"></script>
   </body>
 </html>

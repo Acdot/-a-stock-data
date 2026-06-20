@@ -13,6 +13,7 @@ from app.data_sources import (
     build_backtest,
     build_document_texts,
     build_research,
+    build_v2_score,
     build_valuation,
     normalize_code,
     schedule_refresh,
@@ -42,6 +43,11 @@ def calibration() -> FileResponse:
     return FileResponse(STATIC_DIR / "calibration.html")
 
 
+@app.get("/modern")
+def modern() -> FileResponse:
+    return FileResponse(STATIC_DIR / "modern.html")
+
+
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -67,6 +73,28 @@ def research(code: str) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"数据源请求失败：{exc}") from exc
+
+
+@app.get("/api/v2-score/{code}")
+def v2_score(code: str) -> dict:
+    try:
+        normalize_code(code)
+        return build_v2_score(code, generate_ai=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"V2评分生成失败：{exc}") from exc
+
+
+@app.post("/api/v2-score/{code}")
+def v2_score_ai(code: str, force: bool = False) -> dict:
+    try:
+        normalize_code(code)
+        return build_v2_score(code, generate_ai=True, force=force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"V2 AI评分生成失败：{exc}") from exc
 
 
 @app.post("/api/ai-explain/{code}")

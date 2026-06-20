@@ -248,6 +248,76 @@ button:hover {
   color: var(--muted);
 }
 
+.risk-alert-panel {
+  margin-top: 14px;
+}
+
+.risk-alert-panel.clear {
+  border-color: #d9e7e2;
+}
+
+.risk-alert-panel.has-risk {
+  border-color: #ffd1cc;
+  background: #fffafa;
+}
+
+.risk-alert-list {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.risk-alert-item {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: #fff;
+  min-width: 0;
+}
+
+.risk-alert-item strong,
+.risk-alert-item span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.risk-alert-item strong {
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.risk-alert-item span {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.risk-alert-item.risk {
+  border-color: #ffd1cc;
+}
+
+.risk-alert-item.risk strong {
+  color: var(--red);
+}
+
+.risk-alert-item.watch {
+  border-color: #fde7bd;
+}
+
+.risk-alert-item.watch strong {
+  color: var(--amber);
+}
+
+.risk-alert-item.clear {
+  grid-column: 1 / -1;
+  border-color: #d9e7e2;
+  background: #f7fbf9;
+}
+
+.risk-alert-item.clear strong {
+  color: var(--green);
+}
+
 .metric-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1231,6 +1301,7 @@ th {
 
   .quote-strip,
   .score-grid,
+  .risk-alert-list,
   .report-grid,
   .annual-topic-grid,
   .document-evidence-grid,

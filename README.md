@@ -27,6 +27,8 @@ AI 解读是可选功能。未配置密钥时，页面会正常运行，只是�
 ```powershell
 $env:AI_API_KEY="你的接口密钥"
 $env:AI_MODEL="gpt-4o-mini"
+$env:AI_SUBJECTIVE_MODEL="deepseek-v4-pro"
+$env:FUYAO_API_KEY="你的福耀API Key"
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
@@ -35,6 +37,7 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```powershell
 $env:AI_BASE_URL="https://你的服务地址/v1"
 $env:AI_MODEL="你的模型名"
+$env:AI_SUBJECTIVE_MODEL="最终主观评分使用的更强模型名"
 ```
 
 ## 当前能力

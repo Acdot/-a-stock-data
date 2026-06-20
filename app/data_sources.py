@@ -48,6 +48,7 @@ CACHE_TTL_SECONDS = {
     "ai_explanation": 604800,
     "ai_evidence_review": 604800,
     "ai_subjective_score": 604800,
+    "ai_v2_score": 604800,
 }
 CACHE_LABELS = {
     "quote": "行情",
@@ -90,6 +91,7 @@ BACKTEST_SAMPLE_GROUP_BY_CODE = {
 }
 FINANCIAL_REPORT_PERIODS = 12
 FINANCIAL_REPORT_TYPE = "4"
+FUYAO_BASE_URL = "https://fuyao.aicubes.cn"
 WATCHLIST_FILE = CACHE_DIR / "watchlist.json"
 REFRESH_QUEUE: Queue[str] = Queue()
 REFRESHING_CODES: set[str] = set()
@@ -97,13 +99,14 @@ REFRESH_LOCK = threading.Lock()
 BACKGROUND_STARTED = False
 CACHE_VERSION = 3
 CACHE_ITEM_VERSIONS = {
-    "income_statement": 4,
-    "balance_sheet": 4,
-    "cash_flow": 4,
+    "income_statement": 8,
+    "balance_sheet": 8,
+    "cash_flow": 8,
     "ai_explanation": 1,
-    "document_texts": 6,
-    "ai_evidence_review": 3,
-    "ai_subjective_score": 1,
+    "document_texts": 7,
+    "ai_evidence_review": 5,
+    "ai_subjective_score": 4,
+    "ai_v2_score": 1,
     "announcements": 4,
     "news": 1,
     "margin": 1,
@@ -318,9 +321,9 @@ def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
     return [
         ("quote", lambda: tencent_quote(normalized)),
         ("pe_history", lambda: eastmoney_pe_history(normalized, 3000)),
-        ("income_statement", lambda: sina_financial_report(normalized, "lrb", FINANCIAL_REPORT_PERIODS)),
-        ("balance_sheet", lambda: sina_financial_report(normalized, "fzb", FINANCIAL_REPORT_PERIODS)),
-        ("cash_flow", lambda: sina_financial_report(normalized, "llb", FINANCIAL_REPORT_PERIODS)),
+        ("income_statement", lambda: financial_report_with_fallback(normalized, "income_statement", "lrb")),
+        ("balance_sheet", lambda: financial_report_with_fallback(normalized, "balance_sheet", "fzb")),
+        ("cash_flow", lambda: financial_report_with_fallback(normalized, "cash_flow", "llb")),
         ("company", lambda: eastmoney_stock_info(normalized)),
         ("concepts", lambda: eastmoney_concept_blocks(normalized)),
         ("reports", lambda: eastmoney_reports(normalized, 12)),
@@ -547,6 +550,217 @@ def eastmoney_realtime_quote(code: str) -> dict[str, Any]:
         "volume_ratio": None,
         "pe_static": to_float(data.get("f162")),
     }
+
+
+def fuyao_api_key() -> str:
+    return os.getenv("FUYAO_API_KEY") or os.getenv("AI_CUBES_API_KEY") or ""
+
+
+def fuyao_base_url() -> str:
+    return (os.getenv("FUYAO_BASE_URL") or FUYAO_BASE_URL).rstrip("/")
+
+
+def fuyao_thscode(code: str) -> str:
+    normalized = normalize_code(code)
+    if normalized.startswith(("6", "9")):
+        return f"{normalized}.SH"
+    if normalized.startswith(("8", "4")):
+        return f"{normalized}.BJ"
+    return f"{normalized}.SZ"
+
+
+FUYAO_STATEMENT_ENDPOINTS = {
+    "income_statement": "api/a-share/financials/income-statements",
+    "balance_sheet": "api/a-share/financials/balance-sheets",
+    "cash_flow": "api/a-share/financials/cash-flow-statements",
+}
+
+
+FUYAO_FIELD_MAPS = {
+    "income_statement": {
+        "营业收入": ["total_operating_income", "operating_income", "revenue", "total_revenue", "营业收入"],
+        "营业成本": ["operating_costs", "operating_cost", "cost_of_goods_sold", "营业成本"],
+        "营业总成本": ["operating_expenses", "total_operating_cost", "营业总成本"],
+        "销售费用": ["sales_fee", "selling_expenses", "selling_expense", "销售费用"],
+        "管理费用": ["manage_fee", "admin_expenses", "administrative_expense", "管理费用"],
+        "研发费用": ["research_and_development_expenses", "rd_expense", "r_and_d_expenses", "研发费用"],
+        "财务费用": ["finance_fee", "financial_expense", "财务费用"],
+        "营业利润": ["operating_profit", "营业利润"],
+        "利润总额": ["profit_total", "total_profit", "利润总额"],
+        "所得税费用": ["income_tax_expense", "所得税费用"],
+        "净利润": ["net_profit", "净利润"],
+        "归属于母公司所有者的净利润": [
+            "parent_holder_net_profit",
+            "net_profit_parent_company",
+            "net_profit_attributable_to_parent",
+            "归属于母公司所有者的净利润",
+            "归母净利润",
+        ],
+        "基本每股收益": ["basic_eps", "eps_basic", "基本每股收益"],
+    },
+    "balance_sheet": {
+        "资产总计": ["assets_total", "total_assets", "资产总计"],
+        "流动资产合计": ["total_current_assets", "current_assets_total", "total_current_asset", "流动资产合计"],
+        "非流动资产合计": ["non_current_nets_total", "total_non_current_assets", "non_current_assets_total", "非流动资产合计"],
+        "货币资金": ["cash", "cash_and_equivalents", "monetary_capital", "货币资金"],
+        "应收账款": ["accounts_receivable", "account_receivable", "应收账款"],
+        "存货": ["inventory", "inventories", "存货"],
+        "负债合计": ["total_debt", "total_liabilities", "liabilities_total", "负债合计"],
+        "流动负债合计": ["total_current_debt", "total_current_liabilities", "current_liabilities_total", "流动负债合计"],
+        "非流动负债合计": ["total_non_current_debt", "total_non_current_liabilities", "non_current_liabilities_total", "非流动负债合计"],
+        "所有者权益合计": ["holder_equity_total", "total_equity", "shareholders_equity_total", "所有者权益合计"],
+        "归属于母公司所有者权益合计": [
+            "parent_holder_equity_total",
+            "equity_attributable_to_parent",
+            "归属于母公司所有者权益合计",
+        ],
+    },
+    "cash_flow": {
+        "经营活动产生的现金流量净额": [
+            "act_cash_flow_net",
+            "net_cash_flows_oper_act",
+            "net_cash_flow_operating",
+            "net_operate_cash_flow",
+            "经营活动产生的现金流量净额",
+        ],
+        "投资活动产生的现金流量净额": [
+            "invest_cash_flow_net",
+            "net_cash_flows_inv_act",
+            "net_cash_flow_investing",
+            "net_invest_cash_flow",
+            "投资活动产生的现金流量净额",
+        ],
+        "筹资活动产生的现金流量净额": [
+            "financing_cash_flow_net",
+            "net_cash_flows_fnc_act",
+            "net_cash_flow_financing",
+            "net_finance_cash_flow",
+            "筹资活动产生的现金流量净额",
+        ],
+        "现金及现金等价物净增加额": [
+            "cash_equivalents_net_addition",
+            "net_increase_cash_cash_equ",
+            "net_increase_in_cash",
+            "cash_net_increase",
+            "现金及现金等价物净增加额",
+        ],
+        "购建固定资产、无形资产和其他长期资产支付的现金": [
+            "pay_fixed_assets_etc_cash",
+            "cash_pay_acq_const_fiolta",
+            "cash_paid_for_fixed_assets",
+            "capital_expenditure",
+            "购建固定资产、无形资产和其他长期资产支付的现金",
+        ],
+        "分配股利、利润或偿付利息支付的现金": [
+            "pay_dividends_profits_interest_cash",
+            "cash_pay_dist_dpcp_int_exp",
+            "cash_paid_for_dividends_interest",
+            "分配股利、利润或偿付利息支付的现金",
+        ],
+    },
+}
+
+
+def first_value_from_aliases(row: dict[str, Any], aliases: list[str]) -> Any:
+    normalized = {str(key).lower(): value for key, value in row.items()}
+    for key in aliases:
+        if key in row:
+            return row.get(key)
+        lower_key = key.lower()
+        if lower_key in normalized:
+            return normalized.get(lower_key)
+    return None
+
+
+def fuyao_report_date(row: dict[str, Any]) -> str:
+    value = first_value_from_aliases(
+        row,
+        ["period_end_ms", "report_date_ms", "report_date", "end_date", "date", "period_end", "report_period", "stat_date", "公告日期", "报告期"],
+    )
+    if isinstance(value, (int, float)):
+        text = str(int(value))
+        if len(text) == 8:
+            return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+        if len(text) == 13:
+            return datetime.fromtimestamp(value / 1000).strftime("%Y-%m-%d")
+    text = str(value or "").strip()
+    if re.fullmatch(r"\d{8}", text):
+        return f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    return text[:10]
+
+
+def fuyao_financial_report(code: str, statement_type: str, periods: int = FINANCIAL_REPORT_PERIODS) -> list[dict[str, Any]]:
+    api_key = fuyao_api_key()
+    if not api_key:
+        raise RuntimeError("未配置 FUYAO_API_KEY")
+    endpoint = FUYAO_STATEMENT_ENDPOINTS[statement_type]
+    params = {
+        "thscode": fuyao_thscode(code),
+        "period": "annual",
+        "limit": str(periods),
+    }
+    url = f"{fuyao_base_url()}/{endpoint}?{urllib.parse.urlencode(params)}"
+    payload = urlopen_json(url, headers={"X-api-key": api_key}, retries=1, timeout=12)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    rows = data.get("item") if isinstance(data, dict) else data
+    if isinstance(rows, dict):
+        rows = rows.get("item") or rows.get("items") or rows.get("list") or rows.get("records") or rows.get("data")
+    if not isinstance(rows, list):
+        raise RuntimeError("Fuyao 三表接口返回格式不符合预期")
+
+    field_map = FUYAO_FIELD_MAPS[statement_type]
+    parsed: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        report_date = fuyao_report_date(row)
+        if not report_date:
+            continue
+        record: dict[str, Any] = {"report_date": report_date, "_source": "fuyao"}
+        for target, aliases in field_map.items():
+            value = to_float(first_value_from_aliases(row, aliases))
+            if value is not None:
+                record[target] = value
+        parsed.append(record)
+
+    parsed.sort(key=lambda item: str(item.get("report_date") or ""), reverse=True)
+    return add_statement_yoy(parsed[:periods])
+
+
+def add_statement_yoy(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_year: dict[str, dict[str, Any]] = {str(row.get("report_date", ""))[:4]: row for row in rows}
+    for row in rows:
+        year_text = str(row.get("report_date", ""))[:4]
+        if not year_text.isdigit():
+            continue
+        previous = by_year.get(str(int(year_text) - 1))
+        if not previous:
+            continue
+        for key, value in list(row.items()):
+            if key == "report_date" or key.startswith("_") or key.endswith("_yoy"):
+                continue
+            current_value = to_float(value)
+            previous_value = to_float(previous.get(key))
+            if current_value is None or previous_value in (None, 0):
+                continue
+            row[f"{key}_yoy"] = current_value / previous_value - 1
+    return rows
+
+
+def financial_report_with_fallback(code: str, statement_type: str, sina_type: str) -> list[dict[str, Any]]:
+    fuyao_error = ""
+    try:
+        rows = fuyao_financial_report(code, statement_type, FINANCIAL_REPORT_PERIODS)
+        if rows:
+            return rows
+    except Exception as exc:
+        fuyao_error = str(exc)
+    rows = sina_financial_report(code, sina_type, FINANCIAL_REPORT_PERIODS)
+    for row in rows:
+        row["_source"] = "sina"
+        if fuyao_error:
+            row["_fallback_reason"] = fuyao_error[:240]
+    return rows
 
 
 def sina_financial_report(code: str, report_type: str, periods: int = 8, period_type: str = FINANCIAL_REPORT_TYPE) -> list[dict[str, Any]]:
@@ -1149,11 +1363,11 @@ DOCUMENT_SECTION_RULES = {
 }
 
 EVIDENCE_RULES = [
-    ("moat", "真实护城河", ["品牌", "渠道", "客户", "粘性", "规模", "成本", "专利", "技术", "牌照", "资源", "定价权", "市占率", "高端"]),
-    ("industry", "行业格局与空间", ["行业", "需求", "竞争", "价格战", "市场空间", "渗透率", "周期", "政策", "消费", "景气"]),
+    ("moat", "真实护城河", ["品牌", "渠道", "客户", "粘性", "规模", "成本", "专利", "技术", "牌照", "资源", "定价权", "市占率", "高端", "CRDMO", "CDMO", "CRO", "端到端", "一体化", "TIDES", "全球客户", "客户信任", "声誉"]),
+    ("industry", "行业格局与空间", ["行业", "需求", "竞争", "价格战", "市场空间", "渗透率", "周期", "政策", "消费", "景气", "外包", "创新药", "制药研发", "医药研发", "监管环境", "国际贸易"]),
     ("management", "管理层与资本配置", ["管理层", "战略", "改革", "分红", "回购", "股权激励", "资本开支", "并购", "治理", "股东回报"]),
-    ("execution", "业务质量与执行", ["产品", "渠道", "产能", "库存", "订单", "交付", "研发", "营销", "费用", "直营", "经销"]),
-    ("risk", "非财务风险", ["风险", "诉讼", "处罚", "监管", "关联交易", "担保", "减持", "质押", "客户集中", "供应商", "存货", "商誉"]),
+    ("execution", "业务质量与执行", ["产品", "渠道", "产能", "库存", "订单", "交付", "研发", "营销", "费用", "直营", "经销", "在手订单", "研发人员", "产能效率", "TIDES", "CRDMO"]),
+    ("risk", "非财务风险", ["风险", "诉讼", "处罚", "监管", "关联交易", "担保", "减持", "质押", "客户集中", "供应商", "存货", "商誉", "国际贸易", "监管环境", "地缘", "出口管制", "制裁", "生物安全", "政策超预期"]),
 ]
 
 ANNUAL_TOPIC_RULES = [
@@ -1175,10 +1389,10 @@ RESEARCH_TOPIC_RULES = [
     ("earnings_review", "业绩拆解", ["业绩", "收入", "营业收入", "归母净利润", "利润", "毛利率", "费用率", "净利率", "同比", "环比"]),
     ("growth_drivers", "增长驱动", ["增长", "驱动", "放量", "提价", "新品", "渠道", "扩张", "需求", "动销", "改革"]),
     ("industry_view", "行业判断", ["行业", "需求", "竞争", "价格", "库存", "景气", "周期", "政策", "消费"]),
-    ("moat_competition", "护城河与竞争", ["品牌", "渠道", "竞争优势", "市占率", "定价权", "高端", "份额", "壁垒", "龙头"]),
+    ("moat_competition", "护城河与竞争", ["品牌", "渠道", "竞争优势", "市占率", "定价权", "高端", "份额", "壁垒", "龙头", "CRDMO", "CDMO", "CRO", "端到端", "一体化", "客户粘性", "客户信任", "TIDES"]),
     ("forecast_valuation", "盈利预测与估值", ["盈利预测", "业绩预测", "EPS", "PE", "估值", "目标价", "DCF", "股息率"]),
     ("catalysts", "催化剂与跟踪点", ["催化", "展望", "改革", "新品", "价格", "渠道", "分红", "回购", "预期"]),
-    ("risk_assumptions", "风险与假设", ["风险提示", "风险因素", "不及预期", "假设", "下行风险", "宏观经济", "消费信心"]),
+    ("risk_assumptions", "风险与假设", ["风险提示", "风险因素", "不及预期", "假设", "下行风险", "宏观经济", "消费信心", "国际贸易", "监管环境", "地缘", "出口管制", "制裁", "生物安全", "政策超预期"]),
 ]
 
 DOCUMENT_TOPIC_RULES = {
@@ -2049,6 +2263,140 @@ BASE_WEIGHTS = {
 }
 
 
+RESILIENCE_PROFILES = {
+    "general": {
+        "name": "通用企业",
+        "items": [
+            {"key": "debt_ratio", "label": "资产负债率", "direction": "lower", "good": 45, "risk": 70, "weight": 0.25},
+            {"key": "debt_trend", "label": "年报负债率变化", "direction": "debt_change", "good": 3, "risk": 10, "weight": 0.15},
+            {"key": "current_ratio", "label": "流动比率", "direction": "higher", "good": 1.5, "risk": 0.8, "weight": 0.15},
+            {"key": "cash_debt", "label": "现金/负债", "direction": "higher", "good": 0.35, "risk": 0.10, "weight": 0.20},
+            {"key": "cash_profit", "label": "经营现金流/净利润", "direction": "higher", "good": 1.0, "risk": 0.30, "weight": 0.25},
+        ],
+    },
+    "consumer_brand": {
+        "name": "消费品牌类",
+        "items": [
+            {"key": "debt_ratio", "label": "资产负债率", "direction": "lower", "good": 35, "risk": 60, "weight": 0.20},
+            {"key": "debt_trend", "label": "年报负债率变化", "direction": "debt_change", "good": 3, "risk": 8, "weight": 0.15},
+            {"key": "cash_debt", "label": "现金/负债", "direction": "higher", "good": 0.60, "risk": 0.20, "weight": 0.30},
+            {"key": "cash_profit", "label": "经营现金流/净利润", "direction": "higher", "good": 1.0, "risk": 0.50, "weight": 0.30},
+            {"key": "current_ratio", "label": "流动比率", "direction": "higher", "good": 1.2, "risk": 0.8, "weight": 0.05},
+        ],
+    },
+    "software_light_asset": {
+        "name": "软件轻资产类",
+        "items": [
+            {"key": "debt_ratio", "label": "资产负债率", "direction": "lower", "good": 35, "risk": 60, "weight": 0.20},
+            {"key": "debt_trend", "label": "年报负债率变化", "direction": "debt_change", "good": 4, "risk": 10, "weight": 0.10},
+            {"key": "cash_debt", "label": "现金/负债", "direction": "higher", "good": 0.70, "risk": 0.20, "weight": 0.35},
+            {"key": "cash_profit", "label": "经营现金流/净利润", "direction": "higher", "good": 0.8, "risk": 0.0, "weight": 0.30},
+            {"key": "current_ratio", "label": "流动比率", "direction": "higher", "good": 1.2, "risk": 0.7, "weight": 0.05},
+        ],
+    },
+    "manufacturing_growth": {
+        "name": "制造成长类",
+        "items": [
+            {"key": "debt_ratio", "label": "资产负债率", "direction": "lower", "good": 50, "risk": 75, "weight": 0.30},
+            {"key": "debt_trend", "label": "年报负债率变化", "direction": "debt_change", "good": 5, "risk": 15, "weight": 0.20},
+            {"key": "cash_debt", "label": "现金/负债", "direction": "higher", "good": 0.25, "risk": 0.08, "weight": 0.20},
+            {"key": "cash_profit", "label": "经营现金流/净利润", "direction": "higher", "good": 0.8, "risk": 0.20, "weight": 0.25},
+            {"key": "current_ratio", "label": "流动比率", "direction": "higher", "good": 1.0, "risk": 0.6, "weight": 0.05},
+        ],
+    },
+    "healthcare": {
+        "name": "医药医疗类",
+        "items": [
+            {"key": "debt_ratio", "label": "资产负债率", "direction": "lower", "good": 40, "risk": 65, "weight": 0.25},
+            {"key": "debt_trend", "label": "年报负债率变化", "direction": "debt_change", "good": 5, "risk": 12, "weight": 0.15},
+            {"key": "cash_debt", "label": "现金/负债", "direction": "higher", "good": 0.45, "risk": 0.12, "weight": 0.25},
+            {"key": "cash_profit", "label": "经营现金流/净利润", "direction": "higher", "good": 0.8, "risk": 0.10, "weight": 0.30},
+            {"key": "current_ratio", "label": "流动比率", "direction": "higher", "good": 1.1, "risk": 0.7, "weight": 0.05},
+        ],
+    },
+    "cyclical": {
+        "name": "周期资源类",
+        "items": [
+            {"key": "debt_ratio", "label": "资产负债率", "direction": "lower", "good": 45, "risk": 70, "weight": 0.35},
+            {"key": "debt_trend", "label": "年报负债率变化", "direction": "debt_change", "good": 5, "risk": 15, "weight": 0.25},
+            {"key": "cash_debt", "label": "现金/负债", "direction": "higher", "good": 0.25, "risk": 0.08, "weight": 0.20},
+            {"key": "cash_profit", "label": "经营现金流/净利润", "direction": "higher", "good": 0.6, "risk": 0.0, "weight": 0.15},
+            {"key": "current_ratio", "label": "流动比率", "direction": "higher", "good": 1.0, "risk": 0.6, "weight": 0.05},
+        ],
+    },
+    "utility_dividend": {
+        "name": "公用事业/稳定分红类",
+        "items": [
+            {"key": "debt_ratio", "label": "资产负债率", "direction": "lower", "good": 60, "risk": 80, "weight": 0.20},
+            {"key": "debt_trend", "label": "年报负债率变化", "direction": "debt_change", "good": 5, "risk": 12, "weight": 0.20},
+            {"key": "cash_profit", "label": "经营现金流/净利润", "direction": "higher", "good": 1.0, "risk": 0.40, "weight": 0.35},
+            {"key": "cash_debt", "label": "现金/负债", "direction": "higher", "good": 0.08, "risk": 0.01, "weight": 0.15},
+            {"key": "current_ratio", "label": "流动比率", "direction": "higher", "good": 0.5, "risk": 0.2, "weight": 0.10},
+        ],
+    },
+    "construction_infrastructure": {
+        "name": "地产基建类",
+        "items": [
+            {"key": "debt_ratio", "label": "资产负债率", "direction": "lower", "good": 65, "risk": 85, "weight": 0.35},
+            {"key": "debt_trend", "label": "年报负债率变化", "direction": "debt_change", "good": 5, "risk": 12, "weight": 0.20},
+            {"key": "cash_debt", "label": "现金/负债", "direction": "higher", "good": 0.12, "risk": 0.03, "weight": 0.25},
+            {"key": "current_ratio", "label": "流动比率", "direction": "higher", "good": 1.0, "risk": 0.6, "weight": 0.15},
+            {"key": "cash_profit", "label": "经营现金流/净利润", "direction": "higher", "good": 0.5, "risk": -0.5, "weight": 0.05},
+        ],
+    },
+}
+
+
+def resilience_profile_for(company_type_id: str) -> dict[str, Any]:
+    return RESILIENCE_PROFILES.get(company_type_id) or RESILIENCE_PROFILES["general"]
+
+
+def grade_debt_ratio_change(value: float | None, good_threshold: float, risk_threshold: float) -> int | None:
+    if value is None:
+        return None
+    if value <= -good_threshold:
+        return 10
+    if value <= 0:
+        return 9
+    if value <= good_threshold:
+        return 8
+    if value <= (good_threshold + risk_threshold) / 2:
+        return 6
+    if value <= risk_threshold:
+        return 4
+    if value <= risk_threshold * 1.2:
+        return 2
+    return 1
+
+
+def grade_resilience_value(value: float | None, item: dict[str, Any]) -> int | None:
+    if value is None:
+        return None
+    direction = item["direction"]
+    good = float(item["good"])
+    risk = float(item["risk"])
+    if direction == "lower":
+        return grade_lower(value, good, risk)
+    if direction == "abs_lower":
+        return grade_abs_lower(value, good, risk)
+    if direction == "debt_change":
+        return grade_debt_ratio_change(value, good, risk)
+    if direction == "higher":
+        midpoint = (good + risk) / 2
+        if value >= good * 1.25:
+            return 10
+        if value >= good:
+            return 8
+        if value >= midpoint:
+            return 6
+        if value >= risk:
+            return 4
+        if value >= min(risk, 0):
+            return 2
+        return 1
+    return None
+
+
 EQUITY_KEYS = [
     "归属于母公司的股东权益合计",
     "归属于母公司股东权益合计",
@@ -2917,19 +3265,19 @@ def build_financial_scorecards(
             ("资产/权益不高于 6 倍", None if leverage is None else leverage < 6),
             ("手续费收入占比不低于 25%", None if fee_revenue_ratio is None else fee_revenue_ratio > 25),
             ("投资收益占比不高于 55%", None if investment_revenue_ratio is None else investment_revenue_ratio < 55),
-            ("年报 ROE 不低于 6%", None if roe_latest is None else roe_latest > 6),
+            ("信用减值/营收不高于 15%", None if credit_loss_revenue_ratio is None else credit_loss_revenue_ratio < 15),
         ]
         resilience_metrics = {
             "资产/权益": metric(leverage, "倍", source=latest_annual_income_label),
             "手续费收入占比": metric(fee_revenue_ratio, "%", source=latest_annual_income_label),
             "投资收益占比": metric(investment_revenue_ratio, "%", source=latest_annual_income_label),
-            "年报ROE": metric(roe_latest, "%", source=latest_annual_income_label),
+            "信用减值/营收": metric(credit_loss_revenue_ratio, "%", source=latest_annual_income_label),
         }
         resilience_grade_items = [
             ("资产/权益", grade_lower(leverage, 4.5, 7), 1.3),
             ("手续费收入占比", grade_higher(fee_revenue_ratio, 25), 1.0),
             ("投资收益占比", grade_lower(investment_revenue_ratio, 40, 60), 0.8),
-            ("年报ROE", grade_higher(roe_latest, 6), 1.0),
+            ("信用减值/营收", grade_lower(credit_loss_revenue_ratio, 8, 20), 1.0),
         ]
     else:
         resilience_checks = [
@@ -3336,21 +3684,28 @@ def build_scorecards(
         pe_growth_ratio_source = recent_growth_label if revenue_cagr is not None else long_growth_label
     if quote.get("pb") is not None and quote["pb"] > 0 and annual_roe_latest and annual_roe_latest > 0:
         pb_roe_ratio = quote["pb"] / annual_roe_latest
-    resilience_checks = [
-        (f"资产负债率不高于 {safe_round(thresholds['debt_good'])}%", None if debt_ratio is None else debt_ratio < thresholds["debt_good"]),
-        (f"年报负债率上升不超过 {safe_round(thresholds['debt_trend_max'])} 个百分点", None if annual_debt_ratio_change is None else annual_debt_ratio_change <= thresholds["debt_trend_max"]),
-        (f"流动比率不低于 {safe_round(thresholds['current_ratio'])} 倍", None if current_ratio is None else current_ratio > thresholds["current_ratio"]),
-        (f"现金/负债不低于 {safe_round(thresholds['cash_debt'])} 倍", None if cash_debt_ratio is None else cash_debt_ratio > thresholds["cash_debt"]),
-        (f"年报经营现金流/净利润不低于 {safe_round(thresholds['cash_profit'])} 倍", None if cash_profit_ratio is None else cash_profit_ratio > thresholds["cash_profit"]),
-    ]
-    resilience_grade_items = [
-        ("资产负债率", grade_lower(debt_ratio, thresholds["debt_good"] * 0.75, thresholds.get("debt_risk", thresholds["debt_good"] * 1.2)), 1.4),
-        ("年报负债率变化", grade_abs_lower(annual_debt_ratio_change, thresholds["debt_trend_max"], thresholds["debt_trend_max"] * 2), 0.9),
-        ("流动比率", grade_higher(current_ratio, thresholds["current_ratio"]), 1.0),
-        ("现金/负债", grade_higher(cash_debt_ratio, thresholds["cash_debt"]), 1.0),
-        ("经营现金流/净利润", grade_higher(cash_profit_ratio, thresholds["cash_profit"]), 1.3),
-    ]
+    resilience_profile = resilience_profile_for(company_type_id)
+    resilience_cash_profit_ratio = annual_cash_profit_avg if annual_cash_profit_avg is not None else cash_profit_ratio
+    resilience_cash_profit_source = annual_label if annual_cash_profit_avg is not None else f"{latest_annual_cash_label} / {latest_annual_income_label}"
+    resilience_value_map = {
+        "debt_ratio": (debt_ratio, "%", latest_balance_label),
+        "debt_trend": (annual_debt_ratio_change, "百分点", annual_label),
+        "current_ratio": (current_ratio, "倍", latest_balance_label),
+        "cash_debt": (cash_debt_ratio, "倍", latest_balance_label),
+        "cash_profit": (resilience_cash_profit_ratio, "倍", resilience_cash_profit_source),
+    }
+    resilience_metrics = {}
+    resilience_grade_items = []
+    for item in resilience_profile["items"]:
+        value, unit, source = resilience_value_map.get(item["key"], (None, "", ""))
+        resilience_metrics[item["label"]] = metric(value, unit, source=source)
+        resilience_grade_items.append((item["label"], grade_resilience_value(value, item), item["weight"]))
+    resilience_available = sum(score is not None for _, score, _ in resilience_grade_items)
     resilience_score = weighted_grade([(score, weight) for _, score, weight in resilience_grade_items])
+    resilience_item_text = "、".join(str(item["label"]) for item in resilience_profile["items"])
+    resilience_weight_text = "、".join(
+        f"{item['label']}{safe_round(float(item['weight']) * 100, 0)}%" for item in resilience_profile["items"]
+    )
     recent_revenue_threshold = thresholds["revenue_cagr"] * 0.75
     recent_profit_threshold = thresholds["profit_cagr"] * 0.75
     growth_checks = [
@@ -3558,32 +3913,24 @@ def build_scorecards(
         ]
         valuation_method = "通用估值规则"
     valuation_available = sum(passed is not None for _, passed in valuation_checks)
-    valuation_raw_score = weighted_grade([(score, weight) for _, score, weight in valuation_grade_items])
-    valuation_score_cap = None
+    valuation_score = weighted_grade([(score, weight) for _, score, weight in valuation_grade_items])
     profit_route_invalid = False
     valuation_redline_notes: list[str] = []
     pe_ttm_value = to_float(quote.get("pe_ttm"))
     if latest_annual_profit is not None and latest_annual_profit < 0:
-        valuation_score_cap = 4
         profit_route_invalid = True
-        valuation_redline_notes.append("估值红线：最新年报净利润为负，估值安全垫最高 4 分。")
+        valuation_redline_notes.append("估值红线：最新年报净利润为负，盈利估值口径需要人工复核。")
     elif pe_ttm_value is not None and pe_ttm_value <= 0:
         if latest_annual_profit is not None and latest_annual_profit > 0:
-            valuation_score_cap = 6
             profit_route_invalid = True
-            valuation_redline_notes.append("估值红线：PE TTM 为负但最新年报盈利为正，估值安全垫最高 6 分。")
+            valuation_redline_notes.append("估值红线：PE TTM 为负但最新年报盈利为正，TTM盈利口径需要人工复核。")
         else:
-            valuation_score_cap = 4
             profit_route_invalid = True
-            valuation_redline_notes.append("估值红线：PE TTM 为负，盈利口径失效，估值安全垫最高 4 分。")
+            valuation_redline_notes.append("估值红线：PE TTM 为负，盈利口径失效，需要人工复核。")
     invalid_valuation_pending_labels: set[str] = set()
     if profit_route_invalid:
         invalid_valuation_pending_labels.update({"PE历史分位", "PE/增长比", "PE/收入增长比", "PB/ROE"})
         valuation_redline_notes.append("盈利口径失效时，PE历史分位、PE/增长比等指标不可用，不按普通数据缺口处理。")
-    if valuation_score_cap is not None:
-        valuation_score = min(valuation_raw_score, valuation_score_cap) if valuation_raw_score is not None else valuation_score_cap
-    else:
-        valuation_score = valuation_raw_score
     valuation_note_items = [
         (label, score)
         for label, score, _ in valuation_grade_items
@@ -3613,23 +3960,18 @@ def build_scorecards(
         {
             "id": "financial_resilience",
             "name": "财报抗压性",
-            "method": "类型化分档评分",
-            "score": None if is_financial else resilience_score,
-            "confidence": "低" if is_financial else confidence_from_data(resilience_available, 4),
-            "metrics": {
-                "资产负债率": metric(debt_ratio, "%", source=latest_balance_label),
-                "年报负债率变化": metric(annual_debt_ratio_change, "百分点", source=annual_label),
-                "流动比率": metric(current_ratio, "倍", source=latest_balance_label),
-                "现金/负债": metric(cash_debt_ratio, "倍", source=latest_balance_label),
-                "经营现金流/净利润": metric(cash_profit_ratio, "倍", source=f"{latest_annual_cash_label} / {latest_annual_income_label}"),
-            },
+            "method": f"类型化指标组合：{resilience_profile['name']}",
+            "score": resilience_score,
+            "confidence": confidence_from_data(resilience_available, len(resilience_profile["items"])),
+            "metrics": resilience_metrics,
             "evidence": [
                 f"公司类型：{company_type['name']}，{company_type['rationale']}。",
-                "金融类暂不使用普通资产负债率/流动比率模型。" if is_financial else "只使用偿债与现金流指标，不参与增长和估值打分。",
-                f"最新经营现金流/净利润为 {safe_round(cash_profit_ratio) if cash_profit_ratio is not None else '待取数'}。",
+                f"抗压口径：{resilience_profile['name']}，使用指标：{resilience_item_text}。",
+                f"指标权重：{resilience_weight_text}。",
+                f"抗压现金流口径：多年平均经营现金流/净利润为 {safe_round(annual_cash_profit_avg) if annual_cash_profit_avg is not None else '待取数'}，最新年报为 {safe_round(cash_profit_ratio) if cash_profit_ratio is not None else '待取数'}。",
             ]
             + grade_notes([(label, score) for label, score, _ in resilience_grade_items]),
-            "review_required": is_financial or cash_profit_ratio is None or debt_ratio is None,
+            "review_required": resilience_available < 3,
         },
         {
             "id": "growth",
@@ -3702,7 +4044,7 @@ def build_scorecards(
             ]
             + valuation_redline_notes
             + grade_notes(valuation_note_items),
-            "review_required": dividend_yield is None or valuation_score_cap is not None,
+            "review_required": dividend_yield is None or profit_route_invalid,
         },
         {
             "id": "risk",
@@ -4020,16 +4362,20 @@ def research_conclusion(score: float | None, scored_modules: int, flags: list[st
     return conclusion
 
 
-def ai_config() -> dict[str, Any]:
+def ai_config(*, model_override: str | None = None) -> dict[str, Any]:
     api_key = os.getenv("AI_API_KEY") or os.getenv("OPENAI_API_KEY")
     base_url = (os.getenv("AI_BASE_URL") or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-    model = os.getenv("AI_MODEL") or "gpt-4o-mini"
+    model = model_override or os.getenv("AI_MODEL") or "gpt-4o-mini"
     return {
         "configured": bool(api_key),
         "api_key": api_key,
         "base_url": base_url,
         "model": model,
     }
+
+
+def ai_subjective_config() -> dict[str, Any]:
+    return ai_config(model_override=os.getenv("AI_SUBJECTIVE_MODEL") or "deepseek-v4-pro")
 
 
 def compact_metric_payload(metrics: dict[str, Any], *, limit: int = 8) -> dict[str, Any]:
@@ -4115,6 +4461,11 @@ def ai_explanation_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
             "如果数据缺失，要明确说缺失，而不是推断。",
             "语言要直接、具体，避免空话。",
         ],
+        "score_policy": {
+            "scored_dimensions": ["moat", "industry", "management", "execution"],
+            "alert_only_dimensions": ["risk"],
+            "note": "risk/非财务风险只作为风险提示输出，不参与overall_score，不应作为第五个评分维度展示。",
+        },
         "payload": payload,
     }
     return [
@@ -4175,8 +4526,14 @@ def ai_http_error_message(status: int, body: str) -> str:
     return f"AI 接口请求失败：OpenAI 返回 {status}。{detail}"
 
 
-def call_ai_messages(messages: list[dict[str, str]], *, timeout: int = 45) -> dict[str, Any]:
-    config = ai_config()
+def call_ai_messages(
+    messages: list[dict[str, str]],
+    *,
+    timeout: int = 45,
+    config: dict[str, Any] | None = None,
+    extra_body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    config = config or ai_config()
     if not config["configured"]:
         raise RuntimeError("未配置 AI_API_KEY。请先在环境变量中配置 AI_API_KEY；如使用非 OpenAI 兼容服务，再配置 AI_BASE_URL 和 AI_MODEL。")
     body = {
@@ -4185,6 +4542,8 @@ def call_ai_messages(messages: list[dict[str, str]], *, timeout: int = 45) -> di
         "temperature": 0.2,
         "response_format": {"type": "json_object"},
     }
+    if extra_body:
+        body.update(extra_body)
     request = urllib.request.Request(
         f"{config['base_url']}/chat/completions",
         headers={
@@ -4248,20 +4607,6 @@ def coverage_level_with_events(item: dict[str, Any]) -> str:
     return base
 
 
-def coverage_strength_floor(item: dict[str, Any]) -> int:
-    level = item.get("level")
-    floor_by_level = {"充足": 4, "一般": 3, "偏少": 2, "不足": 1}
-    floor = floor_by_level.get(str(level), 1)
-    event_count = int(item.get("event") or 0)
-    total = int(item.get("total") or 0)
-    source_count = int(item.get("source_count") or 0)
-    if event_count >= 4 and total >= 12 and source_count >= 3:
-        floor = max(floor, 4)
-    elif event_count >= 2 and source_count >= 2:
-        floor = max(floor, 3)
-    return min(floor, 5)
-
-
 def merge_event_coverage(coverage: dict[str, Any], event_materials: dict[str, Any] | None) -> dict[str, Any]:
     merged = {key: dict(value or {}) for key, value in coverage.items()}
     source_sets: dict[str, set[str]] = {key: set() for key in merged}
@@ -4282,7 +4627,6 @@ def merge_event_coverage(coverage: dict[str, Any], event_materials: dict[str, An
         else:
             bucket["event"] = int(bucket.get("event") or 0)
         bucket["level"] = coverage_level_with_events(bucket)
-        bucket["strength_floor"] = coverage_strength_floor(bucket)
     return merged
 
 
@@ -4406,7 +4750,7 @@ def ai_evidence_review_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
         },
         "rules": [
             "证据强度不是公司质量分，只代表材料是否足够支持判断。",
-            "必须参考 payload.coverage。覆盖度为“不足”或“偏少”的类别，除非证据质量非常明确，否则 evidence_strength 不应超过3。",
+            "必须参考 payload.coverage。覆盖度为“不足”或“偏少”的类别，应降低置信度并说明证据缺口；不要仅因材料数量少就机械压低证据强度。",
             "必须优先参考 payload.annual_topics 中的年报事实；年报专题能直接支持判断时，优先级高于研报观点。",
             "payload.research_topics 是研报精读结果，用来识别外部观点、盈利预测、风险假设、催化剂和多篇研报共识。",
             "payload.event_materials 是公告、分红、股东户数、解禁等事件材料；非财务风险和资本配置判断必须优先检查这些事件。",
@@ -4429,7 +4773,10 @@ def ai_evidence_review_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
 
 def bounded_int(value: Any, default: int, low: int, high: int) -> int:
     try:
-        parsed = int(value)
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("non-finite score")
+        parsed = math.floor(number + 0.5) if number >= 0 else math.ceil(number - 0.5)
     except Exception:
         parsed = default
     return max(low, min(high, parsed))
@@ -4457,6 +4804,15 @@ MATERIAL_EVENT_GUARD_KEYWORDS = [
     "大宗交易",
     "ESG",
     "提价",
+    "地缘政治",
+    "国际贸易",
+    "监管环境",
+    "出口管制",
+    "制裁",
+    "生物安全",
+    "生物安全法案",
+    "BIOSECURE",
+    "美国",
 ]
 
 
@@ -4517,8 +4873,6 @@ def normalize_ai_evidence_review(raw: dict[str, Any], payload: dict[str, Any]) -
         coverage_item = coverage.get(category_id) or {}
         support_text = support_by_category.get(str(category_id), "")
         ai_strength = bounded_int(item.get("evidence_strength"), 1, 1, 5)
-        strength_floor = bounded_int(coverage_item.get("strength_floor"), 1, 1, 5)
-        strength = max(ai_strength, strength_floor)
         selected = item.get("selected_evidence") if isinstance(item.get("selected_evidence"), list) else []
         conclusion = strip_unsupported_event_claims(
             str(item.get("conclusion") or ""),
@@ -4530,9 +4884,8 @@ def normalize_ai_evidence_review(raw: dict[str, Any], payload: dict[str, Any]) -
                 "id": category_id,
                 "name": item.get("name") or name,
                 "coverage": coverage_item,
-                "evidence_strength": strength,
+                "evidence_strength": ai_strength,
                 "ai_evidence_strength": ai_strength,
-                "strength_floor": strength_floor,
                 "conclusion": conclusion or "证据不足，需人工复核",
                 "positive": [str(x)[:160] for x in (item.get("positive") or [])[:3]],
                 "negative": [str(x)[:160] for x in (item.get("negative") or [])[:3]],
@@ -4562,11 +4915,11 @@ def normalize_ai_evidence_review(raw: dict[str, Any], payload: dict[str, Any]) -
 
 
 SUBJECTIVE_SCORE_WEIGHTS = {
-    "moat": 0.30,
-    "industry": 0.20,
-    "management": 0.20,
-    "execution": 0.20,
-    "risk": 0.10,
+    "moat": 0.375,
+    "industry": 0.25,
+    "management": 0.25,
+    "execution": 0.125,
+    "risk": 0.0,
 }
 
 
@@ -4590,7 +4943,7 @@ def subjective_score_prompt(payload: dict[str, Any], evidence_review: dict[str, 
             {"id": "industry", "name": "行业格局与空间", "meaning": "行业需求、竞争烈度、价格环境、政策和长期空间"},
             {"id": "management", "name": "管理层与资本配置", "meaning": "治理、分红回购、激励、战略执行和资本开支质量"},
             {"id": "execution", "name": "业务质量与执行", "meaning": "产品、渠道、库存、订单、运营效率和经营落地能力"},
-            {"id": "risk", "name": "非财务风险", "meaning": "10 分表示风险低；诉讼、处罚、质押、减持、问询、负面新闻等越多分越低"},
+            {"id": "risk", "name": "非财务风险", "meaning": "10 分表示风险低；诉讼、处罚、质押、减持、问询、负面新闻、外部政策、地缘政治、国际贸易、监管环境等风险越大分越低"},
         ],
         "output_schema": {
             "overall_score": "1-10数字，可带1位小数",
@@ -4616,7 +4969,9 @@ def subjective_score_prompt(payload: dict[str, Any], evidence_review: dict[str, 
             "必须参考 evidence_review.categories 中的证据强度和结论；证据强度低时可以给中性分，但置信度必须降低。",
             "不得因为材料多就自动高分，分数取决于材料方向和结论支撑力。",
             "不得新增输入材料没有出现的具体事件，例如回购、处罚、诉讼、减持、质押、担保、问询等。",
-            "如果没有具体负面事件，risk 维度不能因为泛泛风险提示给极低分；应给中性或偏高，并说明仍需跟踪。",
+            "risk 维度不能只看已经发生的诉讼处罚；重大外部政策、地缘政治、国际贸易、监管环境、客户集中、行业监管变化等结构性风险也应实质扣分。",
+            "如果只有模板化风险提示且没有业务相关性，risk 可以中性或偏高；如果风险直接影响公司客户、订单、海外业务、监管准入或经营前提，应按影响程度扣分并说明依据。",
+            "真实护城河只评估竞争优势本身，不要因为外部政策风险而直接压低护城河；外部风险应主要反映在 industry 或 risk 维度。",
             "整体分按权重理解：真实护城河30%，行业20%，管理层20%，业务执行20%，非财务风险10%。",
         ],
         "evidence_review": evidence_review or {},
@@ -4674,6 +5029,16 @@ def normalize_subjective_score(raw: dict[str, Any], payload: dict[str, Any], evi
             support_text,
             "当前主观判断以下方证据片段为准。",
         )
+        positive_items = [
+            strip_unsupported_event_claims(str(x), support_text, "")[:160]
+            for x in (raw_item.get("positive") or [])[:2]
+            if strip_unsupported_event_claims(str(x), support_text, "")
+        ]
+        negative_items = [
+            strip_unsupported_event_claims(str(x), support_text, "")[:160]
+            for x in (raw_item.get("negative") or [])[:2]
+            if strip_unsupported_event_claims(str(x), support_text, "")
+        ]
         categories.append(
             {
                 "id": category_id,
@@ -4684,16 +5049,8 @@ def normalize_subjective_score(raw: dict[str, Any], payload: dict[str, Any], evi
                 "coverage": coverage_item,
                 "evidence_strength": review_item.get("evidence_strength"),
                 "reason": reason or "证据不足，需人工复核。",
-                "positive": [
-                    strip_unsupported_event_claims(str(x), support_text, "")[:160]
-                    for x in (raw_item.get("positive") or [])[:2]
-                    if strip_unsupported_event_claims(str(x), support_text, "")
-                ],
-                "negative": [
-                    strip_unsupported_event_claims(str(x), support_text, "")[:160]
-                    for x in (raw_item.get("negative") or [])[:2]
-                    if strip_unsupported_event_claims(str(x), support_text, "")
-                ],
+                "positive": positive_items[:2],
+                "negative": negative_items[:2],
                 "missing": [str(x)[:120] for x in (raw_item.get("missing") or [])[:2]],
             }
         )
@@ -4719,14 +5076,23 @@ def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, An
     payload = ai_evidence_payload(documents, event_materials=event_materials)
     evidence_review_result = build_ai_evidence_review(normalized, force=False)
     evidence_review = evidence_review_result.get("review") or {}
-    signature = ai_payload_signature({"payload": payload, "evidence_review": evidence_review, "weights": SUBJECTIVE_SCORE_WEIGHTS})
+    config = ai_subjective_config()
+    subjective_extra_body = {"thinking": {"type": "enabled"}, "reasoning_effort": "high"} if str(config.get("model") or "").startswith("deepseek-v4-pro") else {}
+    signature = ai_payload_signature(
+        {
+            "payload": payload,
+            "evidence_review": evidence_review,
+            "weights": SUBJECTIVE_SCORE_WEIGHTS,
+            "model": config.get("model"),
+            "extra_body": subjective_extra_body,
+        }
+    )
     cached = read_cache(normalized, "ai_subjective_score", allow_stale=False)
     if cached is not None and not force:
         data = cached.get("data") or {}
         if data.get("signature") == signature:
             return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
 
-    config = ai_config()
     if not config["configured"]:
         return {
             "code": normalized,
@@ -4738,7 +5104,12 @@ def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, An
             "signature": signature,
             "score": None,
         }
-    raw = call_ai_messages(subjective_score_prompt(payload, evidence_review), timeout=75)
+    raw = call_ai_messages(
+        subjective_score_prompt(payload, evidence_review),
+        timeout=120,
+        config=config,
+        extra_body=subjective_extra_body,
+    )
     score = normalize_subjective_score(raw, payload, evidence_review)
     result = {
         "code": normalized,
@@ -4756,6 +5127,366 @@ def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, An
     }
     write_cache(normalized, "ai_subjective_score", result)
     return result
+
+
+V2_RUBRIC_VERSION = "v2.1.0"
+V2_DIMENSION_WEIGHTS = {
+    "financial_resilience": 0.20,
+    "moat_quality": 0.25,
+    "growth_potential": 0.20,
+    "valuation_safety": 0.20,
+    "investment_stability": 0.15,
+}
+
+
+def score_card_by_id(research: dict[str, Any], card_id: str) -> dict[str, Any]:
+    return next((card for card in research.get("scores", []) if card.get("id") == card_id), {})
+
+
+def card_score(card: dict[str, Any], *, risk: bool = False) -> int | float | None:
+    value = card.get("risk_score") if risk else card.get("score")
+    return value if isinstance(value, (int, float)) else None
+
+
+def compact_score_card(card: dict[str, Any]) -> dict[str, Any]:
+    metrics = {}
+    for key, value in list((card.get("metrics") or {}).items())[:8]:
+        if isinstance(value, dict):
+            metrics[key] = {
+                "value": value.get("value"),
+                "unit": value.get("unit"),
+                "source": value.get("source"),
+            }
+        else:
+            metrics[key] = value
+    return {
+        "id": card.get("id"),
+        "name": card.get("name"),
+        "score": card.get("risk_score") if card.get("id") == "risk" else card.get("score"),
+        "method": card.get("method"),
+        "metrics": metrics,
+        "evidence": (card.get("evidence") or [])[:6],
+        "risk_reasons": card.get("risk_reasons") or [],
+    }
+
+
+def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
+    system = (
+        "你是公司估值平台的V2评分助手。你只基于输入中的规则分、财务指标、年报/研报/公告证据进行判断，"
+        "不得补充输入之外的事实，不得给买入卖出建议。输出必须是严格JSON。"
+    )
+    user = {
+        "task": "请对护城河质量、增长潜力、投资稳健性给出AI证据分；同时对财务抗压性给出指标点评和总分解释，但不要改写财务抗压性分数。",
+        "rubric_version": V2_RUBRIC_VERSION,
+        "score_scale": {
+            "10": "证据充分且方向非常强",
+            "8": "证据较强，少量缺口或风险",
+            "6": "中性偏好，有一定支撑但优势不突出",
+            "4": "偏弱，证据不足或正负混杂",
+            "2": "明显较弱或存在重要负面证据",
+        },
+        "rules": [
+            "ai_score必须是1到10的整数，不允许小数。",
+            "护城河质量只评价竞争优势持续性，不因为估值贵便宜扣分。",
+            "增长潜力要结合历史增长、分业务/产品线索、行业空间、竞争格局和研报预期。",
+            "投资稳健性高分表示持有更稳，低分表示风险大；需要结合规则红线、公告事件、政策监管、客户集中、周期波动等。",
+            "估值安全垫和财务抗压性不由AI重新打分，只由规则分决定。",
+            "财务抗压性只做解释：逐项解释核心指标数值形成原因、该数值对偿债/现金流安全的含义，以及它为什么支撑或拖累规则总分。",
+            "财务抗压性点评必须使用payload.rule_cards.financial_resilience.metrics里的指标名称，不要新增表格中不存在的指标。",
+        ],
+        "output_schema": {
+            "overall": "80字以内总结",
+            "financial_resilience_review": {
+                "summary": "120字以内，解释财务抗压性总分及主要支撑/拖累因素",
+                "metric_comments": [
+                    {
+                        "metric": "必须与财务抗压性核心指标名称一致",
+                        "comment": "40字以内，解释该数值的原因和含义",
+                    }
+                ],
+            },
+            "dimensions": [
+                {
+                    "id": "moat_quality/growth_potential/investment_stability",
+                    "ai_score": "1-10整数",
+                    "reason": "一句话解释",
+                    "evidence": ["关键证据，最多3条"],
+                    "risks": ["扣分点或待复核点，最多3条"],
+                }
+            ],
+            "risk_alerts": ["需要放到风险提示区的事项，最多5条"],
+        },
+        "payload": payload,
+    }
+    return [
+        {"role": "system", "content": system},
+        {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+    ]
+
+
+def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
+    raw_dimensions = raw.get("dimensions") if isinstance(raw.get("dimensions"), list) else []
+    allowed = {"moat_quality", "growth_potential", "investment_stability"}
+    dimensions: dict[str, Any] = {}
+    for item in raw_dimensions:
+        if not isinstance(item, dict):
+            continue
+        dimension_id = str(item.get("id") or "")
+        if dimension_id not in allowed:
+            continue
+        dimensions[dimension_id] = {
+            "id": dimension_id,
+            "ai_score": bounded_int(item.get("ai_score"), 6, 1, 10),
+            "reason": str(item.get("reason") or "")[:180],
+            "evidence": [str(x)[:160] for x in (item.get("evidence") or [])[:3]],
+            "risks": [str(x)[:160] for x in (item.get("risks") or [])[:3]],
+        }
+    financial_review_raw = raw.get("financial_resilience_review") if isinstance(raw.get("financial_resilience_review"), dict) else {}
+    raw_metric_comments = (
+        financial_review_raw.get("metric_comments")
+        if isinstance(financial_review_raw.get("metric_comments"), list)
+        else []
+    )
+    metric_comments = {}
+    for item in raw_metric_comments:
+        if not isinstance(item, dict):
+            continue
+        metric_name = str(item.get("metric") or "").strip()
+        comment = str(item.get("comment") or "").strip()
+        if metric_name and comment:
+            metric_comments[metric_name] = comment[:120]
+
+    return {
+        "overall": str(raw.get("overall") or "")[:220],
+        "financial_resilience_review": {
+            "summary": str(financial_review_raw.get("summary") or "")[:220],
+            "metric_comments": dict(list(metric_comments.items())[:8]),
+        },
+        "dimensions": dimensions,
+        "risk_alerts": [str(x)[:160] for x in (raw.get("risk_alerts") or [])[:5]],
+    }
+
+
+def v2_ai_payload(research: dict[str, Any], evidence_review: dict[str, Any] | None) -> dict[str, Any]:
+    cards = {
+        card_id: compact_score_card(score_card_by_id(research, card_id))
+        for card_id in ["financial_resilience", "growth", "moat_proxy", "valuation_safety", "risk"]
+    }
+    return {
+        "company": research.get("company") or {},
+        "company_type": research.get("company_type") or {},
+        "data_dates": research.get("data_dates") or {},
+        "rule_cards": cards,
+        "qualitative_evidence": research.get("qualitative_evidence") or {},
+        "evidence_review": evidence_review or {},
+    }
+
+
+def build_ai_v2_score(code: str, research: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    evidence_result = build_ai_evidence_review(normalized, force=False)
+    evidence_review = evidence_result.get("review") or {}
+    payload = v2_ai_payload(research, evidence_review)
+    config = ai_subjective_config()
+    extra_body = {"thinking": {"type": "enabled"}, "reasoning_effort": "high"} if str(config.get("model") or "").startswith("deepseek-v4-pro") else {}
+    signature = ai_payload_signature(
+        {
+            "rubric_version": V2_RUBRIC_VERSION,
+            "payload": payload,
+            "model": config.get("model"),
+            "extra_body": extra_body,
+        }
+    )
+    cached = read_cache(normalized, "ai_v2_score", allow_stale=False)
+    if cached is not None and not force:
+        data = cached.get("data") or {}
+        if data.get("signature") == signature:
+            return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
+
+    if not config["configured"]:
+        return {
+            "code": normalized,
+            "configured": False,
+            "cached": False,
+            "as_of": None,
+            "model": config["model"],
+            "message": "未配置AI接口，暂不能生成V2 AI评分。",
+            "signature": signature,
+            "score": None,
+        }
+    raw = call_ai_messages(v2_ai_prompt(payload), timeout=120, config=config, extra_body=extra_body)
+    score = normalize_v2_ai_score(raw)
+    result = {
+        "code": normalized,
+        "configured": True,
+        "cached": False,
+        "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "model": config["model"],
+        "rubric_version": V2_RUBRIC_VERSION,
+        "signature": signature,
+        "score": score,
+    }
+    write_cache(normalized, "ai_v2_score", result)
+    return result
+
+
+def combine_rule_ai(rule_score: int | float | None, ai_score: int | float | None, rule_weight: float) -> int | None:
+    if rule_score is None and ai_score is None:
+        return None
+    if rule_score is None:
+        return bounded_int(ai_score, 6, 1, 10) if ai_score is not None else None
+    if ai_score is None:
+        return bounded_int(rule_score, 6, 1, 10)
+    return bounded_int(float(rule_score) * rule_weight + float(ai_score) * (1 - rule_weight), 6, 1, 10)
+
+
+def v2_dimension(
+    *,
+    dimension_id: str,
+    name: str,
+    method: str,
+    rule_score: int | float | None,
+    ai_item: dict[str, Any] | None = None,
+    rule_weight: float = 1.0,
+    metrics: dict[str, Any] | None = None,
+    evidence: list[str] | None = None,
+) -> dict[str, Any]:
+    ai_score = ai_item.get("ai_score") if isinstance(ai_item, dict) else None
+    score = combine_rule_ai(rule_score, ai_score, rule_weight)
+    return {
+        "id": dimension_id,
+        "name": name,
+        "weight": V2_DIMENSION_WEIGHTS[dimension_id],
+        "score": score,
+        "rule_score": rule_score,
+        "ai_score": ai_score,
+        "method": method,
+        "metrics": metrics or {},
+        "evidence": evidence or [],
+        "ai_reason": (ai_item.get("reason") or "") if isinstance(ai_item, dict) else "",
+        "ai_evidence": (ai_item.get("evidence") or []) if isinstance(ai_item, dict) else [],
+        "ai_risks": (ai_item.get("risks") or []) if isinstance(ai_item, dict) else [],
+        "ai_metric_comments": (ai_item.get("metric_comments") or {}) if isinstance(ai_item, dict) else {},
+        "ai_summary": (ai_item.get("summary") or "") if isinstance(ai_item, dict) else "",
+    }
+
+
+def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    research = build_research(normalized)
+    cards = {card.get("id"): card for card in research.get("scores", [])}
+    ai_result = None
+    cached = read_cache(normalized, "ai_v2_score", allow_stale=False)
+    if cached is not None and not force:
+        cached_data = cached.get("data") or {}
+        if cached_data.get("rubric_version") == V2_RUBRIC_VERSION:
+            ai_result = {**cached_data, "cached": True, "as_of": cached.get("fetched_at_text")}
+    if generate_ai:
+        ai_result = build_ai_v2_score(normalized, research, force=force)
+    ai_score = (ai_result or {}).get("score") or {}
+    ai_dimensions = ai_score.get("dimensions") or {}
+    financial_ai_review = ai_score.get("financial_resilience_review") or {}
+
+    financial_card = cards.get("financial_resilience", {})
+    moat_card = cards.get("moat_proxy", {})
+    growth_card = cards.get("growth", {})
+    valuation_card = cards.get("valuation_safety", {})
+    risk_card = cards.get("risk", {})
+
+    dimensions = [
+        v2_dimension(
+            dimension_id="financial_resilience",
+            name="财务抗压性",
+            method=financial_card.get("method") or "类型化规则评分",
+            rule_score=card_score(financial_card),
+            ai_item=financial_ai_review,
+            rule_weight=1.0,
+            metrics=financial_card.get("metrics") or {},
+            evidence=(financial_card.get("evidence") or [])[:4],
+        ),
+        v2_dimension(
+            dimension_id="moat_quality",
+            name="护城河质量",
+            method="护城河代理指标50% + AI证据50%",
+            rule_score=card_score(moat_card),
+            ai_item=ai_dimensions.get("moat_quality"),
+            rule_weight=0.5,
+            metrics=moat_card.get("metrics") or {},
+            evidence=(moat_card.get("evidence") or [])[:4],
+        ),
+        v2_dimension(
+            dimension_id="growth_potential",
+            name="增长潜力",
+            method="历史增长规则40% + AI增长证据60%",
+            rule_score=card_score(growth_card),
+            ai_item=ai_dimensions.get("growth_potential"),
+            rule_weight=0.4,
+            metrics=growth_card.get("metrics") or {},
+            evidence=(growth_card.get("evidence") or [])[:4],
+        ),
+        v2_dimension(
+            dimension_id="valuation_safety",
+            name="估值安全垫",
+            method="类型化估值规则评分",
+            rule_score=card_score(valuation_card),
+            rule_weight=1.0,
+            metrics=valuation_card.get("metrics") or {},
+            evidence=(valuation_card.get("evidence") or [])[:4],
+        ),
+        v2_dimension(
+            dimension_id="investment_stability",
+            name="投资稳健性",
+            method="客观风险50% + AI风险稳健性50%",
+            rule_score=card_score(risk_card, risk=True),
+            ai_item=ai_dimensions.get("investment_stability"),
+            rule_weight=0.5,
+            metrics=risk_card.get("metrics") or {},
+            evidence=(risk_card.get("evidence") or [])[:4],
+        ),
+    ]
+    total_weight = sum(item["weight"] for item in dimensions if item.get("score") is not None)
+    total = (
+        sum(float(item["score"]) * item["weight"] for item in dimensions if item.get("score") is not None) / total_weight
+        if total_weight
+        else None
+    )
+    risk_alerts = []
+    risk_alert = research.get("risk_alert") or {}
+    risk_alerts.extend(risk_alert.get("reasons") or [])
+    if ai_score.get("risk_alerts"):
+        risk_alerts.extend(ai_score.get("risk_alerts") or [])
+    for item in dimensions:
+        if item["id"] == "investment_stability":
+            risk_alerts.extend(item.get("ai_risks") or [])
+
+    return {
+        "code": normalized,
+        "rubric_version": V2_RUBRIC_VERSION,
+        "quote": research.get("quote") or {},
+        "company": research.get("company") or {},
+        "company_type": research.get("company_type") or {},
+        "data_dates": research.get("data_dates") or {},
+        "total_score": total,
+        "conclusion": v2_conclusion(total),
+        "dimensions": dimensions,
+        "risk_alerts": list(dict.fromkeys(str(item) for item in risk_alerts if item))[:8],
+        "ai": ai_result or {"configured": None, "cached": False, "score": None},
+        "refresh": research.get("refresh") or {},
+    }
+
+
+def v2_conclusion(score: float | None) -> str:
+    if score is None:
+        return "待建档"
+    if score >= 8.5:
+        return "综合质量强，估值与风险仍需复核"
+    if score >= 7:
+        return "整体较稳，适合继续跟踪关键变量"
+    if score >= 5.5:
+        return "中性，需要明确优势和风险边界"
+    if score >= 4:
+        return "偏弱，需谨慎复核主要短板"
+    return "高风险，暂不适合依赖自动评分"
 
 
 def build_ai_evidence_review(code: str, *, force: bool = False) -> dict[str, Any]:
