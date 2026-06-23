@@ -343,7 +343,9 @@ input {
   color: var(--muted);
 }
 
-.financial-card {
+.financial-card,
+.moat-card,
+.growth-card {
   grid-column: 1 / -1;
 }
 
@@ -427,6 +429,47 @@ input {
 
 .resilience-table tr:last-child td {
   border-bottom: 0;
+}
+
+.growth-table {
+  min-width: 920px;
+}
+
+.growth-table th:first-child,
+.growth-table td:first-child {
+  width: 14%;
+}
+
+.growth-table td:nth-child(2),
+.growth-table td:nth-child(3),
+.growth-table td:nth-child(4),
+.growth-table td:nth-child(5),
+.growth-table td:nth-child(6) {
+  width: auto;
+  white-space: normal;
+}
+
+.growth-table-block {
+  display: grid;
+  gap: 8px;
+}
+
+.table-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.table-title strong {
+  font-size: 15px;
+}
+
+.table-title span {
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: right;
 }
 
 .muted-text {
@@ -519,6 +562,14 @@ input {
   .query-band {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .table-title {
+    display: grid;
+  }
+
+  .table-title span {
+    text-align: left;
   }
 
   .status {

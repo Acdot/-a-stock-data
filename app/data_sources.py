@@ -91,6 +91,13 @@ BACKTEST_SAMPLE_GROUP_BY_CODE = {
 }
 FINANCIAL_REPORT_PERIODS = 12
 FINANCIAL_REPORT_TYPE = "4"
+DOCUMENT_TEXT_SCHEMA_VERSION = 9
+DOCUMENT_ANNUAL_REPORT_TARGET = 5
+DOCUMENT_ANNUAL_REPORT_FETCH = 20
+DOCUMENT_LATEST_PERIODIC_TARGET = 1
+DOCUMENT_LATEST_PERIODIC_FETCH = 20
+DOCUMENT_RESEARCH_REPORT_TARGET = 10
+DOCUMENT_RESEARCH_REPORT_FETCH = 12
 FUYAO_BASE_URL = "https://fuyao.aicubes.cn"
 WATCHLIST_FILE = CACHE_DIR / "watchlist.json"
 REFRESH_QUEUE: Queue[str] = Queue()
@@ -103,7 +110,7 @@ CACHE_ITEM_VERSIONS = {
     "balance_sheet": 8,
     "cash_flow": 8,
     "ai_explanation": 1,
-    "document_texts": 7,
+    "document_texts": 9,
     "ai_evidence_review": 5,
     "ai_subjective_score": 4,
     "ai_v2_score": 1,
@@ -1260,6 +1267,58 @@ def cninfo_annual_reports(code: str, page_size: int = 3) -> list[dict[str, Any]]
     return reports[:page_size]
 
 
+def cninfo_periodic_reports(code: str, page_size: int = 20) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    is_sh = normalized.startswith(("6", "9"))
+    payload = urllib.parse.urlencode(
+        {
+            "stock": f"{normalized},{cninfo_orgid(normalized)}",
+            "tabName": "fulltext",
+            "pageSize": str(page_size),
+            "pageNum": "1",
+            "column": "sse" if is_sh else "szse",
+            "category": "category_yjdbg_szsh;category_bndbg_szsh;category_ndbg_szsh;",
+            "plate": "sh" if is_sh else "sz",
+            "seDate": "",
+            "searchkey": "",
+            "secid": "",
+            "sortName": "",
+            "sortType": "",
+            "isHLtitle": "true",
+        }
+    ).encode("utf-8")
+    response = urlopen_json(
+        "https://www.cninfo.com.cn/new/hisAnnouncement/query",
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Referer": "https://www.cninfo.com.cn/new/disclosure",
+            "Origin": "https://www.cninfo.com.cn",
+        },
+        data=payload,
+        retries=2,
+        timeout=15,
+    )
+    reports: list[dict[str, Any]] = []
+    for item in response.get("announcements", []) or []:
+        title = item.get("announcementTitle", "")
+        if "英文" in title or "摘要" in title:
+            continue
+        adjunct_url = item.get("adjunctUrl", "")
+        reports.append(
+            {
+                "title": title,
+                "type": item.get("announcementTypeName", "") or "定期报告",
+                "date": cninfo_ts_to_date(item.get("announcementTime")),
+                "announcement_id": item.get("announcementId", ""),
+                "adjunct_url": adjunct_url,
+                "pdf_url": f"https://static.cninfo.com.cn/{adjunct_url}" if adjunct_url else "",
+                "adjunct_size": item.get("adjunctSize"),
+                "url": f"https://www.cninfo.com.cn/new/disclosure/detail?annoId={item.get('announcementId', '')}",
+            }
+        )
+    return reports[:page_size]
+
+
 def document_cache_dir(code: str) -> Path:
     return CACHE_DIR / normalize_code(code) / "documents"
 
@@ -1681,7 +1740,7 @@ def aggregate_document_evidence(documents: list[dict[str, Any]]) -> dict[str, An
                 continue
             counts[category] += 1
             coverage[category]["total"] += 1
-            if doc.get("kind") == "annual_report":
+            if doc.get("kind") in ("annual_report", "latest_periodic_report"):
                 coverage[category]["annual"] += 1
             if doc.get("kind") == "research_report":
                 coverage[category]["research"] += 1
@@ -1766,15 +1825,24 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
     cached = read_cache(normalized, "document_texts", allow_stale=False)
     if cached is not None and not force:
         data = cached.get("data") or {}
-        if data.get("schema_version") == 6 and data.get("evidence_summary"):
+        if data.get("schema_version") == DOCUMENT_TEXT_SCHEMA_VERSION and data.get("evidence_summary"):
             return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
 
-    annual_reports = cninfo_annual_reports(normalized, 2)
-    research_reports = eastmoney_reports(normalized, 8)
+    annual_reports = cninfo_annual_reports(normalized, DOCUMENT_ANNUAL_REPORT_FETCH)
+    periodic_reports = cninfo_periodic_reports(normalized, DOCUMENT_LATEST_PERIODIC_FETCH)
+    research_reports = eastmoney_reports(normalized, DOCUMENT_RESEARCH_REPORT_FETCH)
     announcements = cninfo_announcements(normalized, 20)
     documents: list[dict[str, Any]] = []
+    annual_report_ids = {str(item.get("announcement_id") or item.get("pdf_url") or "") for item in annual_reports[:DOCUMENT_ANNUAL_REPORT_TARGET]}
+    latest_annual_date = max((str(item.get("date") or "") for item in annual_reports[:DOCUMENT_ANNUAL_REPORT_TARGET]), default="")
+    latest_periodic_reports = [
+        item
+        for item in periodic_reports
+        if str(item.get("announcement_id") or item.get("pdf_url") or "") not in annual_report_ids
+        and str(item.get("date") or "") > latest_annual_date
+    ][:DOCUMENT_LATEST_PERIODIC_TARGET]
 
-    for item in annual_reports[:1]:
+    for item in annual_reports[:DOCUMENT_ANNUAL_REPORT_TARGET]:
         if not item.get("pdf_url"):
             continue
         doc = {
@@ -1803,7 +1871,36 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
             doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
         documents.append(doc)
 
-    for item in research_reports[:5]:
+    for item in latest_periodic_reports:
+        if not item.get("pdf_url"):
+            continue
+        doc = {
+            "kind": "latest_periodic_report",
+            "title": item.get("title", ""),
+            "date": item.get("date", ""),
+            "source": "巨潮资讯",
+            "url": item.get("url", ""),
+            "pdf_url": item.get("pdf_url", ""),
+        }
+        try:
+            downloaded = download_pdf_document(
+                normalized,
+                source="periodic",
+                doc_id=str(item.get("announcement_id") or item.get("date") or "periodic"),
+                url=str(item.get("pdf_url")),
+                title=str(item.get("title") or "periodic"),
+            )
+            extracted = extract_pdf_text(downloaded["path"], max_pages=80, max_chars=220000)
+            doc.update({"downloaded": True, **downloaded, **extracted})
+            if extracted.get("text"):
+                periodic_text = str(extracted.get("text") or "")
+                doc.update(analyze_document_text("annual_report", periodic_text))
+                doc.update(analyze_annual_report_text(periodic_text))
+        except Exception as exc:
+            doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
+        documents.append(doc)
+
+    for item in research_reports[:DOCUMENT_RESEARCH_REPORT_TARGET]:
         if not item.get("pdf_url"):
             continue
         doc = {
@@ -1865,14 +1962,25 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
     evidence_summary = aggregate_document_evidence(documents)
     research_topic_summary = aggregate_research_topics(documents)
     result = {
-        "schema_version": 6,
+        "schema_version": DOCUMENT_TEXT_SCHEMA_VERSION,
         "code": normalized,
+        "material_policy": {
+            "annual_report_target": DOCUMENT_ANNUAL_REPORT_TARGET,
+            "annual_report_fetch": DOCUMENT_ANNUAL_REPORT_FETCH,
+            "latest_periodic_report_target": DOCUMENT_LATEST_PERIODIC_TARGET,
+            "latest_periodic_report_fetch": DOCUMENT_LATEST_PERIODIC_FETCH,
+            "research_report_target": DOCUMENT_RESEARCH_REPORT_TARGET,
+            "research_report_fetch": DOCUMENT_RESEARCH_REPORT_FETCH,
+            "announcement_target": 4,
+            "note": "年报优先；最新季报/半年报晚于最新年报时额外解析；研报不足时按实际可取得数量解析。",
+        },
         "documents": documents,
         "summary": {
             "total": len(documents),
             "downloaded": sum(1 for doc in documents if doc.get("downloaded")),
             "text_ready": sum(1 for doc in documents if doc.get("ok") and doc.get("text")),
             "annual_reports": sum(1 for doc in documents if doc.get("kind") == "annual_report"),
+            "latest_periodic_reports": sum(1 for doc in documents if doc.get("kind") == "latest_periodic_report"),
             "research_reports": sum(1 for doc in documents if doc.get("kind") == "research_report"),
             "announcement_reports": sum(1 for doc in documents if doc.get("kind") == "announcement"),
             "sections": sum(len(doc.get("sections") or []) for doc in documents),
@@ -4630,6 +4738,72 @@ def merge_event_coverage(coverage: dict[str, Any], event_materials: dict[str, An
     return merged
 
 
+GROWTH_TABLE_KEYWORDS = [
+    "主营业务分产品",
+    "主营业务分行业",
+    "主营业务分销售模式",
+    "分产品",
+    "营业收入",
+    "毛利率",
+    "收入构成",
+    "产品结构",
+    "盈利预测",
+    "财务摘要和估值指标",
+    "增长率(%)",
+    "增长率（%）",
+]
+
+
+def growth_table_snippets_from_documents(documents: dict[str, Any], *, limit: int = 8) -> list[dict[str, Any]]:
+    snippets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    used_positions: dict[str, list[int]] = {}
+    for doc in documents.get("documents") or []:
+        text = str(doc.get("text") or "")
+        if not text:
+            continue
+        doc_key = str(doc.get("title") or doc.get("source") or doc.get("kind") or "")
+        used_positions.setdefault(doc_key, [])
+        doc_added = 0
+        max_per_doc = 1 if doc.get("kind") == "annual_report" else 2
+        for keyword in GROWTH_TABLE_KEYWORDS:
+            search_from = 0
+            while len(snippets) < limit and doc_added < max_per_doc:
+                pos = text.find(keyword, search_from)
+                if pos < 0:
+                    break
+                search_from = pos + len(keyword)
+                if any(abs(pos - used) < 1600 for used in used_positions[doc_key]):
+                    continue
+                start = max(0, pos - 300)
+                end = min(len(text), pos + 1200)
+                snippet = compact_whitespace(text[start:end])
+                key = snippet[:180]
+                if key in seen:
+                    continue
+                seen.add(key)
+                used_positions[doc_key].append(pos)
+                doc_added += 1
+                snippets.append(
+                    {
+                        "document_kind": doc.get("kind"),
+                        "document_title": doc.get("title"),
+                        "document_date": doc.get("date"),
+                        "source": doc.get("source"),
+                        "keyword": keyword,
+                        "snippet": snippet[:1200],
+                    }
+                )
+                break
+            if len(snippets) >= limit:
+                break
+            if doc_added >= max_per_doc:
+                break
+        if len(snippets) >= limit:
+            break
+    return snippets
+
+
 def ai_evidence_payload(documents: dict[str, Any], *, event_materials: dict[str, Any] | None = None, per_category: int = 20) -> dict[str, Any]:
     summary = documents.get("summary") or {}
     evidence_summary = documents.get("evidence_summary") or {}
@@ -4640,7 +4814,7 @@ def ai_evidence_payload(documents: dict[str, Any], *, event_materials: dict[str,
     annual_topics: list[dict[str, Any]] = []
     research_topics: list[dict[str, Any]] = []
     for doc in documents.get("documents") or []:
-        if doc.get("kind") == "annual_report":
+        if doc.get("kind") in ("annual_report", "latest_periodic_report"):
             for topic in doc.get("annual_topics") or []:
                 snippets = topic.get("snippets") or []
                 annual_topics.append(
@@ -4701,6 +4875,7 @@ def ai_evidence_payload(documents: dict[str, Any], *, event_materials: dict[str,
             "total": summary.get("total"),
             "text_ready": summary.get("text_ready"),
             "annual_reports": summary.get("annual_reports"),
+            "latest_periodic_reports": summary.get("latest_periodic_reports"),
             "research_reports": summary.get("research_reports"),
             "announcement_reports": summary.get("announcement_reports"),
             "sections": summary.get("sections"),
@@ -4711,6 +4886,7 @@ def ai_evidence_payload(documents: dict[str, Any], *, event_materials: dict[str,
         "annual_topics": annual_topics,
         "research_topic_summary": documents.get("research_topic_summary") or {},
         "research_topics": research_topics[:40],
+        "growth_table_snippets": growth_table_snippets_from_documents(documents),
         "event_materials": event_materials or {"items": [], "counts": {}, "total": 0},
         "candidates": candidates,
     }
@@ -5129,7 +5305,7 @@ def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, An
     return result
 
 
-V2_RUBRIC_VERSION = "v2.1.0"
+V2_RUBRIC_VERSION = "v2.4.4"
 V2_DIMENSION_WEIGHTS = {
     "financial_resilience": 0.20,
     "moat_quality": 0.25,
@@ -5176,7 +5352,7 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
         "不得补充输入之外的事实，不得给买入卖出建议。输出必须是严格JSON。"
     )
     user = {
-        "task": "请对护城河质量、增长潜力、投资稳健性给出AI证据分；同时对财务抗压性给出指标点评和总分解释，但不要改写财务抗压性分数。",
+        "task": "请对护城河质量、增长潜力、投资稳健性给出AI证据分；同时对财务抗压性、护城河质量、增长潜力给出表格点评和总分解释。",
         "rubric_version": V2_RUBRIC_VERSION,
         "score_scale": {
             "10": "证据充分且方向非常强",
@@ -5189,10 +5365,19 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
             "ai_score必须是1到10的整数，不允许小数。",
             "护城河质量只评价竞争优势持续性，不因为估值贵便宜扣分。",
             "增长潜力要结合历史增长、分业务/产品线索、行业空间、竞争格局和研报预期。",
+            "如果payload.document_summary.latest_periodic_reports大于0，必须把最新一期季报/半年报中的经营变化作为前瞻判断的重要依据。",
+            "增长潜力历史拆解必须优先使用payload.growth_materials.table_snippets中的年报/研报表格片段，其次使用growth_materials.annual_topics和research_topics。",
+            "增长潜力必须先识别核心产品/业务线；历史拆解优先使用年报披露的分产品/分行业收入、毛利率、毛利额/利润线索，缺失时明确写“材料未披露”，不得猜数。",
+            "增长潜力的未来判断只做未来1-3年的区间/方向判断，不输出确定性单点预测；必须写清依据、风险和置信度。",
+            "分产品利润默认按毛利额或利润贡献线索理解；除非输入材料明确披露产品级净利润，否则不得声称已取得分产品净利润。",
             "投资稳健性高分表示持有更稳，低分表示风险大；需要结合规则红线、公告事件、政策监管、客户集中、周期波动等。",
             "估值安全垫和财务抗压性不由AI重新打分，只由规则分决定。",
-            "财务抗压性只做解释：逐项解释核心指标数值形成原因、该数值对偿债/现金流安全的含义，以及它为什么支撑或拖累规则总分。",
-            "财务抗压性点评必须使用payload.rule_cards.financial_resilience.metrics里的指标名称，不要新增表格中不存在的指标。",
+            "财务抗压性只做解释，不重新打分：逐项解释核心指标数值形成原因、该数值对偿债/现金流安全的含义，以及它为什么支撑或拖累规则总分。",
+            "财务抗压性点评的metric必须使用payload.rule_cards.financial_resilience.metrics里的指标名称；comment不能只复述数值，必须结合公司类型、商业模式、年报专题、研报专题、公告/事件材料解释这些指标为什么会形成。",
+            "财务抗压性总结必须回答：抗压能力来自财务结构还是商业模式；哪些经营压力可能破坏这种抗压性；当前分数为什么合理。",
+            "如果业务背景证据不足，必须明确说材料不足，不得编造预收款、渠道、库存、资本开支、客户结构等输入中没有的事实。",
+            "护城河质量需要结合payload.rule_cards.moat_proxy.metrics中的财务代理指标，以及年报/研报/公告证据中的品牌、渠道、客户、产品、规模、成本、技术、监管、行业格局等业务特征。",
+            "护城河质量点评可以使用财务指标名称，也可以使用业务维度名称；但业务特征必须来自输入材料，不得编造。",
         ],
         "output_schema": {
             "overall": "80字以内总结",
@@ -5202,6 +5387,39 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
                     {
                         "metric": "必须与财务抗压性核心指标名称一致",
                         "comment": "40字以内，解释该数值的原因和含义",
+                    }
+                ],
+            },
+            "moat_quality_review": {
+                "summary": "120字以内，解释护城河质量总分及主要支撑/拖累因素",
+                "metric_comments": [
+                    {
+                        "metric": "核心维度名称，例如多年平均毛利率/品牌力/渠道质量/客户粘性/规模优势",
+                        "value": "数值或业务特点，40字以内",
+                        "comment": "50字以内，解释它如何支撑或削弱护城河",
+                    }
+                ],
+            },
+            "growth_potential_review": {
+                "summary": "120字以内，解释增长潜力总分及主要支撑/拖累因素",
+                "historical_rows": [
+                    {
+                        "business": "产品或业务线名称",
+                        "revenue_history": "过去几年营收表现；没有连续数据写材料未披露",
+                        "gross_margin_history": "过去几年毛利率表现；没有连续数据写材料未披露",
+                        "profit_history": "毛利额/利润贡献线索；没有披露写材料未披露",
+                        "share_or_scale": "收入占比/规模地位；没有披露写材料未披露",
+                        "comment": "50字以内，说明历史增长质量",
+                    }
+                ],
+                "forecast_rows": [
+                    {
+                        "business": "产品或业务线名称",
+                        "revenue_outlook": "未来1-3年收入方向或区间判断",
+                        "margin_outlook": "未来1-3年毛利率方向判断",
+                        "basis": "来自年报/研报/公告的依据",
+                        "risk": "主要不确定性",
+                        "confidence": "高/中/低",
                     }
                 ],
             },
@@ -5256,18 +5474,172 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
         if metric_name and comment:
             metric_comments[metric_name] = comment[:120]
 
+    moat_review_raw = raw.get("moat_quality_review") if isinstance(raw.get("moat_quality_review"), dict) else {}
+    raw_moat_comments = (
+        moat_review_raw.get("metric_comments")
+        if isinstance(moat_review_raw.get("metric_comments"), list)
+        else []
+    )
+    moat_comments = []
+    for item in raw_moat_comments:
+        if not isinstance(item, dict):
+            continue
+        metric_name = str(item.get("metric") or "").strip()
+        value = str(item.get("value") or "").strip()
+        comment = str(item.get("comment") or "").strip()
+        if metric_name and comment:
+            moat_comments.append(
+                {
+                    "metric": metric_name[:80],
+                    "value": value[:120],
+                    "comment": comment[:160],
+                }
+            )
+
+    growth_review_raw = raw.get("growth_potential_review") if isinstance(raw.get("growth_potential_review"), dict) else {}
+    historical_rows = []
+    raw_historical_rows = (
+        growth_review_raw.get("historical_rows")
+        if isinstance(growth_review_raw.get("historical_rows"), list)
+        else []
+    )
+    for item in raw_historical_rows:
+        if not isinstance(item, dict):
+            continue
+        business = str(item.get("business") or "").strip()
+        if not business:
+            continue
+        historical_rows.append(
+            {
+                "business": business[:80],
+                "revenue_history": str(item.get("revenue_history") or "材料未披露")[:140],
+                "gross_margin_history": str(item.get("gross_margin_history") or "材料未披露")[:140],
+                "profit_history": str(item.get("profit_history") or "材料未披露")[:140],
+                "share_or_scale": str(item.get("share_or_scale") or "材料未披露")[:120],
+                "comment": str(item.get("comment") or "")[:180],
+            }
+        )
+
+    forecast_rows = []
+    raw_forecast_rows = (
+        growth_review_raw.get("forecast_rows")
+        if isinstance(growth_review_raw.get("forecast_rows"), list)
+        else []
+    )
+    for item in raw_forecast_rows:
+        if not isinstance(item, dict):
+            continue
+        business = str(item.get("business") or "").strip()
+        if not business:
+            continue
+        forecast_rows.append(
+            {
+                "business": business[:80],
+                "revenue_outlook": str(item.get("revenue_outlook") or "")[:140],
+                "margin_outlook": str(item.get("margin_outlook") or "")[:140],
+                "basis": str(item.get("basis") or "")[:180],
+                "risk": str(item.get("risk") or "")[:160],
+                "confidence": str(item.get("confidence") or "")[:20],
+            }
+        )
+
     return {
         "overall": str(raw.get("overall") or "")[:220],
         "financial_resilience_review": {
             "summary": str(financial_review_raw.get("summary") or "")[:220],
             "metric_comments": dict(list(metric_comments.items())[:8]),
         },
+        "moat_quality_review": {
+            "summary": str(moat_review_raw.get("summary") or "")[:220],
+            "metric_comments": moat_comments[:8],
+        },
+        "growth_potential_review": {
+            "summary": str(growth_review_raw.get("summary") or "")[:240],
+            "historical_rows": historical_rows[:8],
+            "forecast_rows": forecast_rows[:8],
+        },
         "dimensions": dimensions,
         "risk_alerts": [str(x)[:160] for x in (raw.get("risk_alerts") or [])[:5]],
     }
 
 
-def v2_ai_payload(research: dict[str, Any], evidence_review: dict[str, Any] | None) -> dict[str, Any]:
+def compact_topic_payload(topics: list[dict[str, Any]], *, limit: int, snippet_limit: int = 2, snippet_chars: int = 260) -> list[dict[str, Any]]:
+    compacted: list[dict[str, Any]] = []
+    for topic in topics[:limit]:
+        if not isinstance(topic, dict):
+            continue
+        compacted.append(
+            {
+                "document_title": topic.get("document_title"),
+                "document_date": topic.get("document_date"),
+                "source": topic.get("source"),
+                "id": topic.get("id"),
+                "name": topic.get("name"),
+                "coverage": topic.get("coverage"),
+                "hit_count": topic.get("hit_count"),
+                "snippets": [
+                    {
+                        "keyword": snippet.get("keyword"),
+                        "snippet": str(snippet.get("snippet") or "")[:snippet_chars],
+                    }
+                    for snippet in (topic.get("snippets") or [])[:snippet_limit]
+                    if isinstance(snippet, dict)
+                ],
+            }
+        )
+    return compacted
+
+
+def compact_event_materials(event_materials: dict[str, Any] | None, *, limit: int = 12) -> dict[str, Any]:
+    payload = event_materials or {}
+    items = []
+    for item in (payload.get("items") or [])[:limit]:
+        if not isinstance(item, dict):
+            continue
+        items.append(
+            {
+                "sentiment": item.get("sentiment"),
+                "category": item.get("category"),
+                "title": item.get("title"),
+                "date": item.get("date"),
+                "source": item.get("source"),
+                "detail": str(item.get("detail") or "")[:180],
+            }
+        )
+    return {
+        "items": items,
+        "counts": payload.get("counts") or {},
+        "total": payload.get("total") or 0,
+    }
+
+
+def selected_topics_for_growth(evidence_payload: dict[str, Any] | None) -> dict[str, Any]:
+    payload = evidence_payload or {}
+    annual_ids = {"business_model", "revenue_structure", "production_inventory", "rd_innovation", "industry_position", "risk_factors"}
+    research_ids = {"earnings_review", "growth_drivers", "industry_view", "forecast_valuation", "catalysts", "risk_assumptions"}
+    annual_topics = [
+        topic
+        for topic in payload.get("annual_topics") or []
+        if topic.get("id") in annual_ids and (topic.get("snippets") or [])
+    ]
+    research_topics = [
+        topic
+        for topic in payload.get("research_topics") or []
+        if topic.get("id") in research_ids and (topic.get("snippets") or [])
+    ]
+    return {
+        "table_snippets": (payload.get("growth_table_snippets") or [])[:8],
+        "annual_topics": compact_topic_payload(annual_topics, limit=8, snippet_limit=2, snippet_chars=260),
+        "research_topics": compact_topic_payload(research_topics, limit=10, snippet_limit=2, snippet_chars=260),
+        "event_materials": compact_event_materials(payload.get("event_materials"), limit=8),
+    }
+
+
+def v2_ai_payload(
+    research: dict[str, Any],
+    evidence_review: dict[str, Any] | None,
+    evidence_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     cards = {
         card_id: compact_score_card(score_card_by_id(research, card_id))
         for card_id in ["financial_resilience", "growth", "moat_proxy", "valuation_safety", "risk"]
@@ -5279,6 +5651,12 @@ def v2_ai_payload(research: dict[str, Any], evidence_review: dict[str, Any] | No
         "rule_cards": cards,
         "qualitative_evidence": research.get("qualitative_evidence") or {},
         "evidence_review": evidence_review or {},
+        "document_summary": (evidence_payload or {}).get("document_summary") or {},
+        "annual_topics": compact_topic_payload(((evidence_payload or {}).get("annual_topics") or []), limit=12, snippet_limit=2, snippet_chars=240),
+        "research_topic_summary": (evidence_payload or {}).get("research_topic_summary") or {},
+        "research_topics": compact_topic_payload(((evidence_payload or {}).get("research_topics") or []), limit=12, snippet_limit=2, snippet_chars=240),
+        "growth_materials": selected_topics_for_growth(evidence_payload),
+        "event_materials": compact_event_materials((evidence_payload or {}).get("event_materials"), limit=12),
     }
 
 
@@ -5286,7 +5664,12 @@ def build_ai_v2_score(code: str, research: dict[str, Any], *, force: bool = Fals
     normalized = normalize_code(code)
     evidence_result = build_ai_evidence_review(normalized, force=False)
     evidence_review = evidence_result.get("review") or {}
-    payload = v2_ai_payload(research, evidence_review)
+    documents = build_document_texts(normalized)
+    event_materials = evidence_result.get("event_materials")
+    if not event_materials:
+        event_materials = build_event_materials(build_event_research_bundle(normalized, research))
+    evidence_payload = ai_evidence_payload(documents, event_materials=event_materials)
+    payload = v2_ai_payload(research, evidence_review, evidence_payload)
     config = ai_subjective_config()
     extra_body = {"thinking": {"type": "enabled"}, "reasoning_effort": "high"} if str(config.get("model") or "").startswith("deepseek-v4-pro") else {}
     signature = ai_payload_signature(
@@ -5371,6 +5754,93 @@ def v2_dimension(
     }
 
 
+def moat_quality_rows(moat_card: dict[str, Any], moat_review: dict[str, Any]) -> list[dict[str, str]]:
+    review_rows = moat_review.get("metric_comments") if isinstance(moat_review, dict) else []
+    rows: list[dict[str, str]] = []
+    if isinstance(review_rows, list):
+        for item in review_rows:
+            if not isinstance(item, dict):
+                continue
+            metric_name = str(item.get("metric") or "").strip()
+            comment = str(item.get("comment") or "").strip()
+            if not metric_name or not comment:
+                continue
+            rows.append(
+                {
+                    "metric": metric_name,
+                    "value": str(item.get("value") or "").strip(),
+                    "comment": comment,
+                }
+            )
+    if rows:
+        return rows[:8]
+
+    fallback_rows = []
+    for key, value in list((moat_card.get("metrics") or {}).items())[:6]:
+        fallback_rows.append(
+            {
+                "metric": str(key),
+                "value": metric_display_text(value),
+                "comment": "生成 AI 评分后显示该维度的护城河解释。",
+            }
+        )
+    return fallback_rows
+
+
+def growth_historical_rows(growth_card: dict[str, Any], growth_review: dict[str, Any]) -> list[dict[str, str]]:
+    rows = growth_review.get("historical_rows") if isinstance(growth_review, dict) else []
+    if isinstance(rows, list) and rows:
+        return [row for row in rows if isinstance(row, dict)][:8]
+
+    metrics = growth_card.get("metrics") or {}
+    return [
+        {
+            "business": "公司整体",
+            "revenue_history": metric_display_text(metrics.get("十年营收CAGR")),
+            "gross_margin_history": "材料未披露",
+            "profit_history": metric_display_text(metrics.get("十年净利润CAGR")),
+            "share_or_scale": "公司层面",
+            "comment": "生成 AI 评分后，将优先展示分产品/分业务历史拆解。",
+        },
+        {
+            "business": "近三年趋势",
+            "revenue_history": metric_display_text(metrics.get("近三年营收CAGR")),
+            "gross_margin_history": "材料未披露",
+            "profit_history": metric_display_text(metrics.get("近三年净利润CAGR")),
+            "share_or_scale": "公司层面",
+            "comment": "当前为规则指标兜底，不代表产品线数据已完整提取。",
+        },
+    ]
+
+
+def growth_forecast_rows(growth_review: dict[str, Any]) -> list[dict[str, str]]:
+    rows = growth_review.get("forecast_rows") if isinstance(growth_review, dict) else []
+    if isinstance(rows, list) and rows:
+        return [row for row in rows if isinstance(row, dict)][:8]
+    return [
+        {
+            "business": "待生成",
+            "revenue_outlook": "生成 AI 评分后显示未来1-3年收入判断",
+            "margin_outlook": "生成 AI 评分后显示毛利率判断",
+            "basis": "优先使用年报分业务披露、研报预期和公告事件",
+            "risk": "材料不足时会明确标注",
+            "confidence": "-",
+        }
+    ]
+
+
+def metric_display_text(value: Any) -> str:
+    if not isinstance(value, dict):
+        return str(value) if value not in (None, "") else "-"
+    raw_value = value.get("value")
+    if raw_value in (None, ""):
+        return "-"
+    unit = value.get("unit") or ""
+    if isinstance(raw_value, (int, float)):
+        return f"{safe_round(float(raw_value), 2)}{unit}"
+    return f"{raw_value}{unit}"
+
+
 def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False) -> dict[str, Any]:
     normalized = normalize_code(code)
     research = build_research(normalized)
@@ -5386,6 +5856,8 @@ def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False)
     ai_score = (ai_result or {}).get("score") or {}
     ai_dimensions = ai_score.get("dimensions") or {}
     financial_ai_review = ai_score.get("financial_resilience_review") or {}
+    moat_ai_review = ai_score.get("moat_quality_review") or {}
+    growth_ai_review = ai_score.get("growth_potential_review") or {}
 
     financial_card = cards.get("financial_resilience", {})
     moat_card = cards.get("moat_proxy", {})
@@ -5444,6 +5916,22 @@ def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False)
             evidence=(risk_card.get("evidence") or [])[:4],
         ),
     ]
+    for item in dimensions:
+        if item.get("id") == "moat_quality":
+            item["analysis_rows"] = moat_quality_rows(moat_card, moat_ai_review)
+            item["ai_summary"] = (
+                moat_ai_review.get("summary")
+                or item.get("ai_reason")
+                or ""
+            )
+        if item.get("id") == "growth_potential":
+            item["historical_rows"] = growth_historical_rows(growth_card, growth_ai_review)
+            item["forecast_rows"] = growth_forecast_rows(growth_ai_review)
+            item["ai_summary"] = (
+                growth_ai_review.get("summary")
+                or item.get("ai_reason")
+                or ""
+            )
     total_weight = sum(item["weight"] for item in dimensions if item.get("score") is not None)
     total = (
         sum(float(item["score"]) * item["weight"] for item in dimensions if item.get("score") is not None) / total_weight

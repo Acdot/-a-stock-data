@@ -121,10 +121,165 @@ function renderFinancialResilience(item) {
   `;
 }
 
+function renderMoatQuality(item) {
+  const rows = (item.analysis_rows || [])
+    .map((row) => {
+      const comment = row.comment || "生成 AI 评分后显示该维度的护城河解释。";
+      const muted = row.comment ? "" : " muted-text";
+      return `
+        <tr>
+          <td>${escapeHtml(row.metric || "-")}</td>
+          <td><strong>${escapeHtml(row.value || "-")}</strong></td>
+          <td class="${muted}">${escapeHtml(comment)}</td>
+        </tr>
+      `;
+    })
+    .join("");
+  const fallbackRows = Object.entries(item.metrics || {})
+    .map(
+      ([key, value]) => `
+        <tr>
+          <td>${escapeHtml(key)}</td>
+          <td><strong>${escapeHtml(metricValue(value))}</strong></td>
+          <td class="muted-text">生成 AI 评分后显示该维度的护城河解释。</td>
+        </tr>
+      `
+    )
+    .join("");
+  const summary = item.ai_summary || item.ai_reason || "生成 AI 评分后显示护城河质量的综述和总分解释。";
+  const summaryMuted = item.ai_summary || item.ai_reason ? "" : " muted";
+  const aiEvidence = (item.ai_evidence || []).slice(0, 3).map((text) => `<li>${escapeHtml(text)}</li>`).join("");
+
+  return `
+    <article class="dimension-card moat-card ${scoreTone(item.score)}">
+      <div class="dimension-head">
+        <div>
+          <h4>${escapeHtml(item.name)}</h4>
+        </div>
+        <strong>${n(item.score, 0)}</strong>
+      </div>
+      <div class="resilience-table-wrap">
+        <table class="resilience-table">
+          <thead>
+            <tr>
+              <th>核心维度</th>
+              <th>数值或业务特点</th>
+              <th>AI 点评</th>
+            </tr>
+          </thead>
+          <tbody>${rows || fallbackRows}</tbody>
+        </table>
+      </div>
+      <div class="ai-note${summaryMuted}">
+        <strong>AI 总结</strong>
+        <p>${escapeHtml(summary)}</p>
+        ${aiEvidence ? `<ul>${aiEvidence}</ul>` : ""}
+      </div>
+    </article>
+  `;
+}
+
+function renderGrowthPotential(item) {
+  const historicalRows = (item.historical_rows || [])
+    .map(
+      (row) => `
+        <tr>
+          <td>${escapeHtml(row.business || "-")}</td>
+          <td>${escapeHtml(row.revenue_history || "材料未披露")}</td>
+          <td>${escapeHtml(row.gross_margin_history || "材料未披露")}</td>
+          <td>${escapeHtml(row.profit_history || "材料未披露")}</td>
+          <td>${escapeHtml(row.share_or_scale || "材料未披露")}</td>
+          <td>${escapeHtml(row.comment || "")}</td>
+        </tr>
+      `
+    )
+    .join("");
+  const forecastRows = (item.forecast_rows || [])
+    .map(
+      (row) => `
+        <tr>
+          <td>${escapeHtml(row.business || "-")}</td>
+          <td>${escapeHtml(row.revenue_outlook || "-")}</td>
+          <td>${escapeHtml(row.margin_outlook || "-")}</td>
+          <td>${escapeHtml(row.basis || "-")}</td>
+          <td>${escapeHtml(row.risk || "-")}</td>
+          <td>${escapeHtml(row.confidence || "-")}</td>
+        </tr>
+      `
+    )
+    .join("");
+  const summary = item.ai_summary || item.ai_reason || "生成 AI 评分后显示增长潜力的综述和未来1-3年判断。";
+  const summaryMuted = item.ai_summary || item.ai_reason ? "" : " muted";
+  const aiEvidence = (item.ai_evidence || []).slice(0, 3).map((text) => `<li>${escapeHtml(text)}</li>`).join("");
+  const aiRisks = (item.ai_risks || []).slice(0, 3).map((text) => `<li>${escapeHtml(text)}</li>`).join("");
+
+  return `
+    <article class="dimension-card growth-card ${scoreTone(item.score)}">
+      <div class="dimension-head">
+        <div>
+          <h4>${escapeHtml(item.name)}</h4>
+          <p>${escapeHtml(item.method || "")}</p>
+        </div>
+        <strong>${n(item.score, 0)}</strong>
+      </div>
+      <div class="growth-table-block">
+        <div class="table-title">
+          <strong>历史产品/业务拆解</strong>
+          <span>优先使用年报披露；产品级净利润未披露时以毛利额/利润贡献线索替代</span>
+        </div>
+        <div class="resilience-table-wrap">
+          <table class="resilience-table growth-table">
+            <thead>
+              <tr>
+                <th>产品/业务</th>
+                <th>营收表现</th>
+                <th>毛利率表现</th>
+                <th>毛利/利润线索</th>
+                <th>占比/规模</th>
+                <th>AI点评</th>
+              </tr>
+            </thead>
+            <tbody>${historicalRows}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="growth-table-block">
+        <div class="table-title">
+          <strong>未来 1-3 年增长判断</strong>
+          <span>只做方向和区间判断，不做确定性单点预测</span>
+        </div>
+        <div class="resilience-table-wrap">
+          <table class="resilience-table growth-table">
+            <thead>
+              <tr>
+                <th>产品/业务</th>
+                <th>收入判断</th>
+                <th>毛利率判断</th>
+                <th>依据</th>
+                <th>风险</th>
+                <th>置信度</th>
+              </tr>
+            </thead>
+            <tbody>${forecastRows}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="ai-note${summaryMuted}">
+        <strong>AI 总结</strong>
+        <p>${escapeHtml(summary)}</p>
+        ${aiEvidence ? `<ul>${aiEvidence}</ul>` : ""}
+        ${aiRisks ? `<ul class="risk-lines">${aiRisks}</ul>` : ""}
+      </div>
+    </article>
+  `;
+}
+
 function renderDimensions(data) {
   el.dimensionList.innerHTML = (data.dimensions || [])
     .map((item) => {
       if (item.id === "financial_resilience") return renderFinancialResilience(item);
+      if (item.id === "moat_quality") return renderMoatQuality(item);
+      if (item.id === "growth_potential") return renderGrowthPotential(item);
       const metrics = Object.entries(item.metrics || {})
         .slice(0, 3)
         .map(
