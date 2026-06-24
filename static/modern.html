@@ -4,10 +4,12 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light" />
+    <meta name="description" content="基于财务数据、企业原文材料与 AI 证据分析的公司估值研究平台。" />
     <title>公司估值研究台</title>
-    <link rel="stylesheet" href="/static/modern.css?v=20260624-terminal-redesign-2" />
+    <link rel="stylesheet" href="/static/modern.css?v=20260624-clean-interface-copy-1" />
   </head>
   <body>
+    <a class="skip-link" href="#main-content">跳到主要内容</a>
     <header class="app-header">
       <div class="header-inner">
         <div class="brand">
@@ -25,7 +27,7 @@
       </div>
     </header>
 
-    <main class="page">
+    <main id="main-content" class="page">
       <section class="query-band" aria-label="企业查询">
         <div class="query-copy">
           <span class="section-kicker">Company Research</span>
@@ -40,6 +42,10 @@
         </form>
         <div class="actions">
           <button id="ai-button" class="primary-action" type="button">生成完整 AI 评分</button>
+          <button id="export-pdf-button" class="secondary-action" type="button" disabled>
+            <span aria-hidden="true">↓</span>
+            导出 PDF
+          </button>
         </div>
         <p id="status" class="status">输入股票代码查看评分</p>
         <div id="job-progress" class="job-progress" hidden>
@@ -56,8 +62,34 @@
         </div>
       </section>
 
+      <section id="loading-shell" class="loading-shell" aria-live="polite" hidden>
+        <div class="loading-copy">
+          <span></span>
+          <strong>正在整理企业数据</strong>
+          <p>读取财务数据、评分结果与研究材料</p>
+        </div>
+        <div class="loading-columns" aria-hidden="true">
+          <div class="loading-block">
+            <i></i>
+            <i></i>
+            <i></i>
+          </div>
+          <div class="loading-block">
+            <i></i>
+            <i></i>
+          </div>
+        </div>
+      </section>
+
       <section id="result" class="workspace" hidden>
-        <section class="company-overview">
+        <div class="print-report-head" aria-hidden="true">
+          <div>
+            <span>Equity Intelligence</span>
+            <strong>公司估值研究报告</strong>
+          </div>
+          <p id="print-report-meta"></p>
+        </div>
+        <section id="report-overview" class="company-overview">
           <div class="identity">
             <div class="identity-meta">
               <span id="stock-code-label"></span>
@@ -91,27 +123,55 @@
           </dl>
         </section>
 
+        <section class="investment-overview" aria-labelledby="investment-overview-title">
+          <div class="investment-overview-head">
+            <div>
+              <span class="section-kicker">Investment Overview</span>
+              <h3 id="investment-overview-title">投资总述</h3>
+            </div>
+            <span id="overview-as-of" class="overview-as-of"></span>
+          </div>
+          <p id="overview-narrative" class="overview-narrative"></p>
+          <div class="overview-grid-detail">
+            <div class="overview-point strength-point">
+              <span>核心优势</span>
+              <div id="overview-strengths"></div>
+            </div>
+            <div class="overview-point valuation-point">
+              <span>估值判断</span>
+              <p id="overview-valuation"></p>
+            </div>
+            <div class="overview-point tension-point">
+              <span>主要矛盾</span>
+              <div id="overview-tensions"></div>
+            </div>
+            <div class="overview-point tracking-point">
+              <span>关键跟踪项</span>
+              <div id="overview-tracking"></div>
+            </div>
+          </div>
+        </section>
+
+        <nav class="report-index" aria-label="报告目录">
+          <span>报告目录</span>
+          <a href="#report-overview">总览</a>
+          <a href="#dimension-financial-resilience"><i class="index-dot financial-dot"></i>财务抗压</a>
+          <a href="#dimension-moat-quality"><i class="index-dot moat-dot"></i>护城河</a>
+          <a href="#dimension-growth-potential"><i class="index-dot growth-dot"></i>增长潜力</a>
+          <a href="#dimension-valuation-safety"><i class="index-dot valuation-dot"></i>估值安全</a>
+          <a href="#dimension-governance-capital"><i class="index-dot governance-dot"></i>治理配置</a>
+          <a href="#risk-review">风险复核</a>
+        </nav>
+
         <section class="overview-grid">
           <article class="radar-panel">
             <div class="section-head">
               <div>
                 <span class="section-kicker">Quality Profile</span>
                 <h3>五维能力轮廓</h3>
-                <p>财务 · 护城河 · 增长 · 估值 · 治理</p>
               </div>
             </div>
             <canvas id="radar-canvas" width="620" height="430" aria-label="V2 五维评分图"></canvas>
-          </article>
-
-          <article class="summary-panel">
-            <div class="section-head">
-              <div>
-                <span class="section-kicker">Scoring Framework</span>
-                <h3>评分结构</h3>
-                <p id="ai-meta">当前展示规则评分，生成后加入 AI 证据判断</p>
-              </div>
-            </div>
-            <div id="score-policy" class="policy-list"></div>
           </article>
         </section>
 
@@ -120,18 +180,16 @@
             <div>
               <span class="section-kicker">Deep Analysis</span>
               <h3>核心评分分析</h3>
-              <p>规则数据 · 原文证据 · AI 解释</p>
             </div>
           </div>
           <div id="dimension-list" class="dimension-list"></div>
         </section>
 
-        <section class="risk-panel">
+        <section id="risk-review" class="risk-panel">
           <div class="section-head">
             <div>
               <span class="section-kicker risk-kicker">Risk Review</span>
               <h3>重点风险与复核事项</h3>
-              <p>风险不参与加权总分，避免被其他优势机械抵消</p>
             </div>
           </div>
           <div id="risk-content" class="risk-content"></div>
@@ -144,6 +202,6 @@
       <p>评分用于研究辅助，不构成投资建议。</p>
     </footer>
 
-    <script src="/static/modern.js?v=20260624-terminal-redesign-4"></script>
+    <script src="/static/modern.js?v=20260624-taste-redesign-2"></script>
   </body>
 </html>

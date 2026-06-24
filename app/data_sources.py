@@ -6917,6 +6917,10 @@ def build_v2_score(
         "data_dates": research.get("data_dates") or {},
         "total_score": total,
         "conclusion": v2_conclusion(total),
+        "investment_overview": {
+            "overall": str(ai_score.get("overall") or "")[:220],
+            "as_of": (ai_result or {}).get("as_of"),
+        },
         "dimensions": dimensions,
         "risk_alerts": list(dict.fromkeys(str(item) for item in risk_alerts if item))[:8],
         "ai": ai_result or {"configured": None, "cached": False, "score": None},

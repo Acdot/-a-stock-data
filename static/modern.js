@@ -16,13 +16,20 @@ const el = {
   conclusion: document.querySelector("#conclusion"),
   rubricVersion: document.querySelector("#rubric-version"),
   aiButton: document.querySelector("#ai-button"),
-  aiMeta: document.querySelector("#ai-meta"),
+  exportPdfButton: document.querySelector("#export-pdf-button"),
+  printReportMeta: document.querySelector("#print-report-meta"),
+  overviewAsOf: document.querySelector("#overview-as-of"),
+  overviewNarrative: document.querySelector("#overview-narrative"),
+  overviewStrengths: document.querySelector("#overview-strengths"),
+  overviewValuation: document.querySelector("#overview-valuation"),
+  overviewTensions: document.querySelector("#overview-tensions"),
+  overviewTracking: document.querySelector("#overview-tracking"),
   jobProgress: document.querySelector("#job-progress"),
   jobStage: document.querySelector("#job-stage"),
   jobPercent: document.querySelector("#job-percent"),
   jobProgressBar: document.querySelector("#job-progress-bar"),
   jobDetail: document.querySelector("#job-detail"),
-  scorePolicy: document.querySelector("#score-policy"),
+  loadingShell: document.querySelector("#loading-shell"),
   dimensionList: document.querySelector("#dimension-list"),
   riskContent: document.querySelector("#risk-content"),
 };
@@ -34,13 +41,14 @@ let currentCode = codeInput.value;
 let currentData = null;
 let jobPollTimer = null;
 let jobPollCode = null;
+let reportIndexObserver = null;
 
 const DIMENSION_STYLES = {
-  financial_resilience: { color: "#246bfd", open: "#edf3ff" },
-  moat_quality: { color: "#0f766e", open: "#edf8f6" },
-  growth_potential: { color: "#b45309", open: "#fff5e9" },
-  valuation_safety: { color: "#6d4aff", open: "#f2efff" },
-  governance_capital: { color: "#4b5563", open: "#f0f2f5" },
+  financial_resilience: { color: "#0b5f5b", open: "#edf4f2" },
+  moat_quality: { color: "#0b5f5b", open: "#edf4f2" },
+  growth_potential: { color: "#0b5f5b", open: "#edf4f2" },
+  valuation_safety: { color: "#0b5f5b", open: "#edf4f2" },
+  governance_capital: { color: "#0b5f5b", open: "#edf4f2" },
 };
 
 const DIMENSION_KICKERS = {
@@ -83,43 +91,103 @@ function scoreTone(score) {
   return "high";
 }
 
+function conciseText(value, limit = 110) {
+  const text = String(value || "").trim();
+  if (!text) return "";
+  const sentence = text.split(/(?<=[。！？；])/u)[0] || text;
+  return sentence.length > limit ? `${sentence.slice(0, limit)}…` : sentence;
+}
+
+function overviewLines(items) {
+  return items
+    .filter(Boolean)
+    .map((item) => `<p>${escapeHtml(item)}</p>`)
+    .join("");
+}
+
+function setStatus(message, state = "neutral") {
+  statusBox.textContent = message;
+  statusBox.dataset.state = state;
+}
+
+function setLoading(loading) {
+  el.loadingShell.hidden = !loading;
+}
+
+function initReportIndex() {
+  if (reportIndexObserver) reportIndexObserver.disconnect();
+  const links = [...document.querySelectorAll(".report-index a[href^='#']")];
+  const sections = links
+    .map((link) => document.querySelector(link.getAttribute("href")))
+    .filter(Boolean);
+  if (!links.length || !sections.length || !("IntersectionObserver" in window)) return;
+  reportIndexObserver = new IntersectionObserver(
+    (entries) => {
+      const visible = entries
+        .filter((entry) => entry.isIntersecting)
+        .sort((a, b) => b.intersectionRatio - a.intersectionRatio)[0];
+      if (!visible) return;
+      links.forEach((link) => {
+        const active = link.getAttribute("href") === `#${visible.target.id}`;
+        link.classList.toggle("active", active);
+        if (active) link.setAttribute("aria-current", "location");
+        else link.removeAttribute("aria-current");
+      });
+    },
+    { rootMargin: "-18% 0px -68% 0px", threshold: [0.05, 0.2, 0.5] }
+  );
+  sections.forEach((section) => reportIndexObserver.observe(section));
+}
+
+function renderInvestmentOverview(data) {
+  const dimensions = data.dimensions || [];
+  const dimensionMap = new Map(dimensions.map((item) => [item.id, item]));
+  const overview = data.investment_overview || {};
+  const ranked = dimensions
+    .filter((item) => Number.isFinite(Number(item.score)))
+    .sort((a, b) => Number(b.score) - Number(a.score));
+  const strengths = ranked.slice(0, 2).map((item) => {
+    const detail = conciseText(item.ai_reason || item.ai_summary, 88);
+    return `${item.name} ${n(item.score, 0)}分${detail ? `：${detail}` : ""}`;
+  });
+  const valuation = dimensionMap.get("valuation_safety") || {};
+  const governance = dimensionMap.get("governance_capital") || {};
+  const growth = dimensionMap.get("growth_potential") || {};
+  const nonFundamentalRisk = /股东户数|筹码|大宗交易|折价|换手|技术面/u;
+  const risks = [
+    ...(growth.ai_risks || []),
+    ...(data.risk_alerts || []),
+  ]
+    .filter((item) => !nonFundamentalRisk.test(String(item || "")))
+    .map((item) => conciseText(item, 88))
+    .filter((item, index, list) => item && list.indexOf(item) === index);
+  const tracking = [
+    ...(governance.tracking || []),
+    ...risks,
+  ]
+    .filter((item) => !nonFundamentalRisk.test(String(item || "")))
+    .map((item) => conciseText(item, 88))
+    .filter((item, index, list) => item && list.indexOf(item) === index)
+    .slice(0, 3);
+
+  el.overviewNarrative.textContent =
+    overview.overall ||
+    `公司综合评分为${n(data.total_score, 1)}分，${data.conclusion || "需要结合核心模块进一步复核"}。`;
+  el.overviewAsOf.textContent = overview.as_of ? `分析日期 ${shortDate(overview.as_of)}` : "";
+  el.overviewStrengths.innerHTML = overviewLines(strengths.length ? strengths : ["当前尚未形成明确优势判断"]);
+  el.overviewValuation.textContent =
+    conciseText(valuation.ai_summary || valuation.ai_reason, 140) ||
+    `估值安全垫评分为${n(valuation.score, 0)}分，需结合盈利兑现情况持续复核。`;
+  el.overviewTensions.innerHTML = overviewLines(risks.slice(0, 2).length ? risks.slice(0, 2) : ["当前未发现明确风险红线"]);
+  el.overviewTracking.innerHTML = overviewLines(tracking.length ? tracking : ["持续跟踪盈利、现金流和估值变化"]);
+}
+
 function metricValue(metric) {
   if (!metric || typeof metric !== "object") return "-";
   const value = metric.value;
   if (value === null || value === undefined || value === "") return "-";
   if (typeof value === "string") return `${value}${metric.unit || ""}`;
   return `${n(value, 2)}${metric.unit || ""}`;
-}
-
-function renderPolicy(data) {
-  const ai = data.ai || {};
-  const dimensions = new Map((data.dimensions || []).map((item) => [item.id, item]));
-  const generated = ai.score ? "已合成 AI 证据分" : "规则底座";
-  el.aiMeta.textContent = ai.score
-    ? `${generated} · ${ai.model || "-"}${ai.as_of ? ` · ${ai.as_of}` : ""}`
-    : "默认展示规则底座，点击按钮后合成 AI 证据分";
-  el.scorePolicy.innerHTML = [
-    ["financial_resilience", "财务抗压性", "类型化规则评分"],
-    ["moat_quality", "护城河质量", "护城河代理 50% + AI 证据 50%"],
-    ["growth_potential", "增长潜力", "历史增长 40% + AI 证据 60%"],
-    ["valuation_safety", "估值安全垫", "类型化估值规则 + AI 解释"],
-    ["governance_capital", "治理与资本配置", "客观规则 60% + AI 证据 40%"],
-  ]
-    .map(([id, name, text]) => {
-      const item = dimensions.get(id) || {};
-      const style = DIMENSION_STYLES[id] || DIMENSION_STYLES.financial_resilience;
-      return `
-        <div class="policy-item" style="--dimension-color:${style.color}">
-          <span class="policy-swatch" aria-hidden="true"></span>
-          <div class="policy-copy">
-            <strong>${name}</strong>
-            <span>${text}</span>
-          </div>
-          <strong class="policy-score">${n(item.score, 0)}</strong>
-        </div>
-      `;
-    })
-    .join("");
 }
 
 function renderFinancialResilience(item) {
@@ -146,7 +214,6 @@ function renderFinancialResilience(item) {
         <div>
           <span class="dimension-kicker">${DIMENSION_KICKERS.financial_resilience}</span>
           <h4>${escapeHtml(item.name)}</h4>
-          <p>${escapeHtml(item.method || "")}</p>
         </div>
         <strong>${n(item.score, 0)}</strong>
       </div>
@@ -269,14 +336,12 @@ function renderGrowthPotential(item) {
         <div>
           <span class="dimension-kicker">${DIMENSION_KICKERS.growth_potential}</span>
           <h4>${escapeHtml(item.name)}</h4>
-          <p>${escapeHtml(item.method || "")}</p>
         </div>
         <strong>${n(item.score, 0)}</strong>
       </div>
       <div class="growth-table-block">
         <div class="table-title">
           <strong>历史产品/业务拆解</strong>
-          <span>优先使用年报披露；产品级净利润未披露时以毛利额/利润贡献线索替代</span>
         </div>
         <div class="resilience-table-wrap">
           <table class="resilience-table growth-table">
@@ -297,7 +362,6 @@ function renderGrowthPotential(item) {
       <div class="growth-table-block">
         <div class="table-title">
           <strong>未来 1-3 年增长判断</strong>
-          <span>只做方向和区间判断，不做确定性单点预测</span>
         </div>
         <div class="resilience-table-wrap">
           <table class="resilience-table growth-table">
@@ -360,14 +424,12 @@ function renderValuationSafety(item) {
         <div>
           <span class="dimension-kicker">${DIMENSION_KICKERS.valuation_safety}</span>
           <h4>${escapeHtml(item.name)}</h4>
-          <p>${escapeHtml(item.method || "")}</p>
         </div>
         <strong>${n(item.score, 0)}</strong>
       </div>
       <div class="valuation-table-block">
         <div class="table-title">
           <strong>核心估值判断</strong>
-          <span>只评价当前价格是否划算，不重复评价公司质量</span>
         </div>
         <div class="resilience-table-wrap">
           <table class="resilience-table">
@@ -385,7 +447,6 @@ function renderValuationSafety(item) {
       <div class="valuation-table-block">
         <div class="table-title">
           <strong>估值情景</strong>
-          <span>围绕未来盈利是否兑现判断安全垫，不提供买卖建议</span>
         </div>
         <div class="resilience-table-wrap">
           <table class="resilience-table scenario-table">
@@ -434,7 +495,6 @@ function renderGovernanceCapital(item) {
         <div>
           <span class="dimension-kicker">${DIMENSION_KICKERS.governance_capital}</span>
           <h4>${escapeHtml(item.name)}</h4>
-          <p>${escapeHtml(item.method || "")}</p>
         </div>
         <strong>${n(item.score, 0)}</strong>
       </div>
@@ -494,7 +554,6 @@ function renderDimensions(data) {
           <div class="dimension-head">
             <div>
               <h4>${escapeHtml(item.name)}</h4>
-              <p>${escapeHtml(item.method || "")}</p>
             </div>
             <strong>${n(item.score, 0)}</strong>
           </div>
@@ -529,13 +588,17 @@ function drawRadar(data) {
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
   const cssWidth = Math.max(320, rect.width);
-  const cssHeight = Math.min(430, Math.max(340, cssWidth * 0.68));
+  const printing = document.body.classList.contains("printing-report");
+  const cssHeight = printing
+    ? Math.max(300, rect.height)
+    : Math.min(430, Math.max(340, cssWidth * 0.68));
   canvas.width = Math.floor(cssWidth * dpr);
   canvas.height = Math.floor(cssHeight * dpr);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
   const width = cssWidth;
   const height = cssHeight;
+  const printAccent = "#0b5f5b";
   const compact = width < 480;
   const cx = width / 2;
   const cy = height / 2 + 10;
@@ -563,13 +626,13 @@ function drawRadar(data) {
       axisY: cy + Math.sin(angle) * radius,
       name: compact ? compactNames[item.id] || item.name : item.name,
       score: item.score,
-      color: style.color,
+      color: printing ? printAccent : style.color,
     };
   });
 
   ctx.clearRect(0, 0, width, height);
   ctx.lineWidth = 1;
-  ctx.strokeStyle = "#e1e3e8";
+  ctx.strokeStyle = printing ? "#d7d9dc" : "#e1e3e8";
 
   for (let ring = 1; ring <= 5; ring += 1) {
     ctx.beginPath();
@@ -587,7 +650,7 @@ function drawRadar(data) {
     ctx.beginPath();
     ctx.moveTo(cx, cy);
     ctx.lineTo(point.axisX, point.axisY);
-    ctx.strokeStyle = "#e7e8ec";
+    ctx.strokeStyle = printing ? "#e1e2e4" : "#e7e8ec";
     ctx.stroke();
   });
 
@@ -597,8 +660,8 @@ function drawRadar(data) {
     else ctx.lineTo(point.x, point.y);
   });
   ctx.closePath();
-  ctx.fillStyle = "rgba(36, 107, 253, 0.12)";
-  ctx.strokeStyle = "#246bfd";
+  ctx.fillStyle = "rgba(11, 95, 91, 0.10)";
+  ctx.strokeStyle = printAccent;
   ctx.lineWidth = 2.2;
   ctx.fill();
   ctx.stroke();
@@ -614,7 +677,7 @@ function drawRadar(data) {
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    ctx.fillStyle = "#30333a";
+    ctx.fillStyle = printing ? "#25272b" : "#30333a";
     ctx.font = `${compact ? "600 11px" : "600 12px"} -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
     ctx.textAlign = point.labelX < cx - 6 ? "right" : point.labelX > cx + 6 ? "left" : "center";
     ctx.fillText(point.name, point.labelX, point.labelY);
@@ -650,12 +713,23 @@ function render(data) {
     data.total_score === null || data.total_score === undefined ? "-" : `${n(data.total_score, 2)}`;
   el.conclusion.textContent = data.conclusion || "-";
   el.rubricVersion.textContent = data.rubric_version || "-";
+  el.printReportMeta.textContent = [
+    `${quote.name || company.name || "-"}（${quote.code || data.code || "-"}）`,
+    dates.income_statement ? `财报日期 ${shortDate(dates.income_statement)}` : "",
+    `评分版本 ${data.rubric_version || "-"}`,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  el.exportPdfButton.disabled = false;
 
-  renderPolicy(data);
+  renderInvestmentOverview(data);
   renderDimensions(data);
   renderRisks(data);
   resultBox.hidden = false;
-  window.requestAnimationFrame(() => drawRadar(data));
+  window.requestAnimationFrame(() => {
+    drawRadar(data);
+    initReportIndex();
+  });
 }
 
 function stopJobPolling() {
@@ -689,14 +763,19 @@ function renderJobProgress(job) {
 }
 
 async function loadV2(code, { hideResult = true } = {}) {
-  statusBox.textContent = "正在读取 V2 评分";
+  setStatus("正在读取公司评分", "loading");
+  setLoading(true);
   if (hideResult) resultBox.hidden = true;
-  const response = await fetch(`/api/v2-score/${code}`);
-  const data = await response.json();
-  if (!response.ok) throw new Error(data.detail || "读取失败");
-  render(data);
-  statusBox.textContent = data.ai?.score ? "完整评分已就绪" : "规则评分已读取，可生成完整 AI 评分";
-  return data;
+  try {
+    const response = await fetch(`/api/v2-score/${code}`);
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.detail || "读取失败");
+    render(data);
+    setStatus(data.ai?.score ? "完整评分已就绪" : "规则评分已读取，可生成完整 AI 评分", "success");
+    return data;
+  } finally {
+    setLoading(false);
+  }
 }
 
 async function getJobStatus(code) {
@@ -726,7 +805,7 @@ async function pollV2Job(code) {
   } catch (error) {
     stopJobPolling();
     el.aiButton.disabled = false;
-    statusBox.textContent = error.message;
+    setStatus(error.message, "error");
   }
 }
 
@@ -758,7 +837,7 @@ form.addEventListener("submit", (event) => {
   event.preventDefault();
   const code = codeInput.value.trim();
   if (!/^\d{6}$/.test(code)) {
-    statusBox.textContent = "请输入 6 位股票代码";
+    setStatus("请输入 6 位股票代码", "error");
     return;
   }
   stopJobPolling();
@@ -767,7 +846,7 @@ form.addEventListener("submit", (event) => {
   loadV2(code)
     .then(() => resumeV2Job(code))
     .catch((error) => {
-    statusBox.textContent = error.message;
+    setStatus(error.message, "error");
   });
 });
 
@@ -775,8 +854,35 @@ el.aiButton.addEventListener("click", () => {
   startV2Job(currentCode).catch((error) => {
     el.aiButton.disabled = false;
     el.aiButton.textContent = "重试完整 AI 评分";
-    statusBox.textContent = error.message;
+    setStatus(error.message, "error");
   });
+});
+
+el.exportPdfButton.addEventListener("click", () => {
+  if (!currentData || resultBox.hidden) return;
+  const originalTitle = document.title;
+  const companyName = currentData.quote?.name || currentData.company?.name || currentCode;
+  document.title = `${companyName}_${currentCode}_估值研究报告`;
+  document.body.classList.add("printing-report");
+  window.requestAnimationFrame(() => {
+    drawRadar(currentData);
+    window.print();
+    window.setTimeout(() => {
+      document.body.classList.remove("printing-report");
+      document.title = originalTitle;
+      drawRadar(currentData);
+    }, 500);
+  });
+});
+
+window.addEventListener("beforeprint", () => {
+  document.body.classList.add("printing-report");
+  if (currentData) drawRadar(currentData);
+});
+
+window.addEventListener("afterprint", () => {
+  document.body.classList.remove("printing-report");
+  if (currentData) drawRadar(currentData);
 });
 
 window.addEventListener("resize", () => {
@@ -786,5 +892,6 @@ window.addEventListener("resize", () => {
 loadV2(currentCode)
   .then(() => resumeV2Job(currentCode))
   .catch((error) => {
-    statusBox.textContent = error.message;
+    setLoading(false);
+    setStatus(error.message, "error");
   });
