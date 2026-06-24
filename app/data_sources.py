@@ -104,6 +104,10 @@ REFRESH_QUEUE: Queue[str] = Queue()
 REFRESHING_CODES: set[str] = set()
 REFRESH_LOCK = threading.Lock()
 BACKGROUND_STARTED = False
+V2_JOB_QUEUE: Queue[tuple[str, bool]] = Queue()
+V2_RUNNING_CODES: set[str] = set()
+V2_JOB_LOCK = threading.Lock()
+V2_JOB_STARTED = False
 CACHE_VERSION = 3
 CACHE_ITEM_VERSIONS = {
     "income_statement": 8,
@@ -445,6 +449,270 @@ def schedule_refresh(code: str) -> bool:
         REFRESHING_CODES.add(normalized)
     REFRESH_QUEUE.put(normalized)
     return True
+
+
+def v2_job_path(code: str) -> Path:
+    return CACHE_DIR / normalize_code(code) / "v2_job.json"
+
+
+def read_v2_job(code: str) -> dict[str, Any] | None:
+    path = v2_job_path(code)
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def write_v2_job(code: str, data: dict[str, Any]) -> None:
+    path = v2_job_path(code)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = path.with_suffix(".tmp")
+    temp_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    temp_path.replace(path)
+
+
+def update_v2_job(code: str, **changes: Any) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    with V2_JOB_LOCK:
+        current = read_v2_job(normalized) or {
+            "code": normalized,
+            "status": "idle",
+            "stage": "idle",
+            "stage_label": "尚未开始",
+            "progress": 0,
+            "detail": "",
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        current.update(changes)
+        current["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        write_v2_job(normalized, current)
+        return dict(current)
+
+
+def v2_job_status(code: str) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    current = read_v2_job(normalized)
+    if current is None:
+        return {
+            "code": normalized,
+            "status": "idle",
+            "stage": "idle",
+            "stage_label": "尚未开始完整评分",
+            "progress": 0,
+            "detail": "",
+            "result_ready": False,
+        }
+    with V2_JOB_LOCK:
+        running = normalized in V2_RUNNING_CODES
+    if current.get("status") in ("queued", "running") and not running:
+        current = update_v2_job(
+            normalized,
+            status="interrupted",
+            stage="interrupted",
+            stage_label="任务已中断，可重新开始",
+            detail="服务重启或任务异常中断，已完成的基础数据和原文缓存会继续复用。",
+            result_ready=False,
+        )
+    return current
+
+
+def schedule_v2_job(code: str, *, force: bool = False) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    register_watch_code(normalized)
+    with V2_JOB_LOCK:
+        if normalized in V2_RUNNING_CODES:
+            current = read_v2_job(normalized) or {}
+            return {**current, "accepted": False, "already_running": True}
+        cached_score = read_cache(normalized, "ai_v2_score", allow_stale=False)
+        cached_data = (cached_score or {}).get("data") or {}
+        current = read_v2_job(normalized) or {}
+        if (
+            not force
+            and current.get("status") == "completed"
+            and current.get("rubric_version") == V2_RUBRIC_VERSION
+            and cached_data.get("rubric_version") == V2_RUBRIC_VERSION
+        ):
+            return {**current, "accepted": False, "already_completed": True}
+        V2_RUNNING_CODES.add(normalized)
+        job = {
+            "code": normalized,
+            "status": "queued",
+            "stage": "queued",
+            "stage_label": "已加入评分队列",
+            "progress": 1,
+            "detail": "等待后台开始处理",
+            "force": bool(force),
+            "result_ready": False,
+            "error": "",
+            "rubric_version": V2_RUBRIC_VERSION,
+            "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        write_v2_job(normalized, job)
+    V2_JOB_QUEUE.put((normalized, bool(force)))
+    return {**job, "accepted": True}
+
+
+def retry_ai_stage(fn: Callable[[], Any], *, retries: int = 1) -> Any:
+    for attempt in range(retries + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            text = str(exc)
+            transient = any(token in text for token in ["SSL", "EOF", "连接失败", "服务暂时异常", "timed out"])
+            if attempt >= retries or not transient:
+                raise
+            time.sleep(4)
+    raise RuntimeError("AI任务重试失败")
+
+
+def run_v2_job(code: str, *, force: bool = False) -> None:
+    normalized = normalize_code(code)
+    try:
+        update_v2_job(
+            normalized,
+            status="running",
+            stage="base_data",
+            stage_label="正在准备基础数据",
+            progress=5,
+            detail="更新行情、财务三表和公司资料",
+        )
+        refresh_results = refresh_code_data(normalized)
+        missing_core = [
+            CACHE_LABELS.get(item["name"], item["name"])
+            for item in refresh_results
+            if item["name"] in CORE_SOURCE_NAMES and not item.get("ok")
+        ]
+        if missing_core:
+            raise RuntimeError(f"核心数据仍未取得：{'、'.join(missing_core)}")
+
+        update_v2_job(
+            normalized,
+            stage="rule_score",
+            stage_label="基础数据已完成",
+            progress=18,
+            detail="正在计算五维规则底座",
+        )
+        research = build_research(normalized, schedule_updates=False)
+
+        def document_progress(event: dict[str, Any]) -> None:
+            completed = int(event.get("completed") or 0)
+            total = max(int(event.get("total") or 0), 1)
+            progress = 20 + round(completed / total * 45)
+            kind_labels = {
+                "annual_report": "年报",
+                "latest_periodic_report": "最新定期报告",
+                "research_report": "研报",
+                "announcement": "重要公告",
+                "cached": "原文缓存",
+            }
+            kind = str(event.get("kind") or "")
+            title = str(event.get("title") or "")
+            update_v2_job(
+                normalized,
+                stage="documents",
+                stage_label=f"正在准备原文材料 {completed}/{total}",
+                progress=min(progress, 65),
+                detail=f"{kind_labels.get(kind, '材料')}：{title}" if title else "下载并解析年报、研报和重要公告",
+                document_progress={
+                    "completed": completed,
+                    "total": total,
+                    "kind": kind,
+                    "text_ready": int(event.get("text_ready") or 0),
+                },
+            )
+
+        update_v2_job(
+            normalized,
+            stage="documents",
+            stage_label="正在准备原文材料",
+            progress=20,
+            detail="下载并解析年报、研报和重要公告",
+        )
+        documents = build_document_texts(normalized, force=force, progress_callback=document_progress)
+        summary = documents.get("summary") or {}
+        annual_ready = any(
+            doc.get("kind") == "annual_report" and doc.get("ok") and doc.get("text")
+            for doc in documents.get("documents") or []
+        )
+        if not annual_ready:
+            raise RuntimeError("未取得可解析的年报原文，暂不能生成完整AI评分")
+
+        update_v2_job(
+            normalized,
+            stage="evidence",
+            stage_label="正在整理AI证据",
+            progress=72,
+            detail="清洗并分级年报、研报和公告证据",
+        )
+        retry_ai_stage(lambda: build_ai_evidence_review(normalized, force=force), retries=1)
+
+        update_v2_job(
+            normalized,
+            stage="final_score",
+            stage_label="正在生成最终评分",
+            progress=86,
+            detail="DeepSeek正在合成五维评分和逐项解释",
+        )
+        result = retry_ai_stage(
+            lambda: build_v2_score(
+                normalized,
+                generate_ai=True,
+                force=force,
+                schedule_updates=False,
+            ),
+            retries=1,
+        )
+        if not ((result.get("ai") or {}).get("score")):
+            message = (result.get("ai") or {}).get("message") or "AI未返回有效评分"
+            raise RuntimeError(message)
+        update_v2_job(
+            normalized,
+            status="completed",
+            stage="completed",
+            stage_label="完整评分已生成",
+            progress=100,
+            detail="基础数据、原文材料、证据整理和最终评分均已完成",
+            result_ready=True,
+            error="",
+            completed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            rubric_version=result.get("rubric_version") or V2_RUBRIC_VERSION,
+            material_summary=summary,
+        )
+    except Exception as exc:
+        update_v2_job(
+            normalized,
+            status="failed",
+            stage="failed",
+            stage_label="完整评分生成失败",
+            detail=str(exc)[:500],
+            error=str(exc)[:500],
+            result_ready=False,
+        )
+    finally:
+        with V2_JOB_LOCK:
+            V2_RUNNING_CODES.discard(normalized)
+
+
+def v2_job_worker() -> None:
+    while True:
+        code, force = V2_JOB_QUEUE.get()
+        try:
+            run_v2_job(code, force=force)
+        finally:
+            V2_JOB_QUEUE.task_done()
+
+
+def start_v2_job_worker() -> None:
+    global V2_JOB_STARTED
+    if V2_JOB_STARTED:
+        return
+    V2_JOB_STARTED = True
+    thread = threading.Thread(target=v2_job_worker, name="v2-score-worker", daemon=True)
+    thread.start()
 
 
 def refresh_worker() -> None:
@@ -1820,12 +2088,28 @@ def aggregate_research_topics(documents: list[dict[str, Any]]) -> dict[str, Any]
     }
 
 
-def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
+def build_document_texts(
+    code: str,
+    *,
+    force: bool = False,
+    progress_callback: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     normalized = normalize_code(code)
     cached = read_cache(normalized, "document_texts", allow_stale=False)
     if cached is not None and not force:
         data = cached.get("data") or {}
         if data.get("schema_version") == DOCUMENT_TEXT_SCHEMA_VERSION and data.get("evidence_summary"):
+            summary = data.get("summary") or {}
+            if progress_callback:
+                progress_callback(
+                    {
+                        "completed": int(summary.get("total") or 0),
+                        "total": int(summary.get("total") or 0),
+                        "kind": "cached",
+                        "title": "已复用原文材料缓存",
+                        "text_ready": int(summary.get("text_ready") or 0),
+                    }
+                )
             return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
 
     annual_reports = cninfo_annual_reports(normalized, DOCUMENT_ANNUAL_REPORT_FETCH)
@@ -1833,18 +2117,43 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
     research_reports = eastmoney_reports(normalized, DOCUMENT_RESEARCH_REPORT_FETCH)
     announcements = cninfo_announcements(normalized, 20)
     documents: list[dict[str, Any]] = []
-    annual_report_ids = {str(item.get("announcement_id") or item.get("pdf_url") or "") for item in annual_reports[:DOCUMENT_ANNUAL_REPORT_TARGET]}
-    latest_annual_date = max((str(item.get("date") or "") for item in annual_reports[:DOCUMENT_ANNUAL_REPORT_TARGET]), default="")
+    annual_targets = [item for item in annual_reports[:DOCUMENT_ANNUAL_REPORT_TARGET] if item.get("pdf_url")]
+    annual_report_ids = {str(item.get("announcement_id") or item.get("pdf_url") or "") for item in annual_targets}
+    latest_annual_date = max((str(item.get("date") or "") for item in annual_targets), default="")
     latest_periodic_reports = [
         item
         for item in periodic_reports
+        if item.get("pdf_url")
         if str(item.get("announcement_id") or item.get("pdf_url") or "") not in annual_report_ids
         and str(item.get("date") or "") > latest_annual_date
     ][:DOCUMENT_LATEST_PERIODIC_TARGET]
+    research_targets = [
+        item for item in research_reports[:DOCUMENT_RESEARCH_REPORT_TARGET] if item.get("pdf_url")
+    ]
+    announcement_targets = [
+        item for item in select_important_announcements(announcements, limit=4) if item.get("pdf_url")
+    ]
+    planned_total = len(annual_targets) + len(latest_periodic_reports) + len(research_targets) + len(announcement_targets)
+    completed_documents = 0
+    text_ready_documents = 0
 
-    for item in annual_reports[:DOCUMENT_ANNUAL_REPORT_TARGET]:
-        if not item.get("pdf_url"):
-            continue
+    def emit_document_progress(doc: dict[str, Any]) -> None:
+        nonlocal completed_documents, text_ready_documents
+        completed_documents += 1
+        if doc.get("ok") and doc.get("text"):
+            text_ready_documents += 1
+        if progress_callback:
+            progress_callback(
+                {
+                    "completed": completed_documents,
+                    "total": planned_total,
+                    "kind": doc.get("kind"),
+                    "title": doc.get("title"),
+                    "text_ready": text_ready_documents,
+                }
+            )
+
+    for item in annual_targets:
         doc = {
             "kind": "annual_report",
             "title": item.get("title", ""),
@@ -1870,6 +2179,7 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
         except Exception as exc:
             doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
         documents.append(doc)
+        emit_document_progress(doc)
 
     for item in latest_periodic_reports:
         if not item.get("pdf_url"):
@@ -1899,10 +2209,9 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
         except Exception as exc:
             doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
         documents.append(doc)
+        emit_document_progress(doc)
 
-    for item in research_reports[:DOCUMENT_RESEARCH_REPORT_TARGET]:
-        if not item.get("pdf_url"):
-            continue
+    for item in research_targets:
         doc = {
             "kind": "research_report",
             "title": item.get("title", ""),
@@ -1932,8 +2241,9 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
         except Exception as exc:
             doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
         documents.append(doc)
+        emit_document_progress(doc)
 
-    for item in select_important_announcements(announcements, limit=4):
+    for item in announcement_targets:
         doc = {
             "kind": "announcement",
             "title": item.get("title", ""),
@@ -1958,6 +2268,7 @@ def build_document_texts(code: str, *, force: bool = False) -> dict[str, Any]:
         except Exception as exc:
             doc.update({"downloaded": False, "ok": False, "error": str(exc), "text": "", "text_length": 0})
         documents.append(doc)
+        emit_document_progress(doc)
 
     evidence_summary = aggregate_document_evidence(documents)
     research_topic_summary = aggregate_research_topics(documents)
@@ -2109,6 +2420,15 @@ def weighted_grade(items: list[tuple[int | None, float]]) -> int | None:
     total_weight = sum(weight for _, weight in valid)
     if total_weight <= 0:
         return None
+    return min(SCORE_MAX, max(1, round(sum(score * weight for score, weight in valid) / total_weight)))
+
+
+def weighted_grade_available(items: list[tuple[int | None, float]]) -> int | None:
+    """Calculate a grade from available inputs and redistribute missing weights."""
+    valid = [(score, weight) for score, weight in items if score is not None and weight > 0]
+    if not valid:
+        return None
+    total_weight = sum(weight for _, weight in valid)
     return min(SCORE_MAX, max(1, round(sum(score * weight for score, weight in valid) / total_weight)))
 
 
@@ -2286,6 +2606,82 @@ def grade_pe_percentile(value: float | None) -> int | None:
     if value <= 85:
         return 3
     return 1
+
+
+def grade_dividend_years(years: int | None, window: int = 5) -> int | None:
+    if years is None:
+        return None
+    ratio_value = years / max(window, 1)
+    if ratio_value >= 1:
+        return 10
+    if ratio_value >= 0.8:
+        return 8
+    if ratio_value >= 0.6:
+        return 6
+    if ratio_value >= 0.4:
+        return 4
+    if ratio_value > 0:
+        return 2
+    return 1
+
+
+def grade_dilution_rate(value: float | None) -> int | None:
+    if value is None:
+        return None
+    if value <= 0:
+        return 10
+    if value <= 0.05:
+        return 8
+    if value <= 0.15:
+        return 5
+    if value <= 0.30:
+        return 3
+    return 1
+
+
+def grade_retained_profit_conversion(value: float | None) -> int | None:
+    if value is None:
+        return None
+    if value >= 0.30:
+        return 10
+    if value >= 0.18:
+        return 8
+    if value >= 0.08:
+        return 6
+    if value >= 0:
+        return 4
+    return 1
+
+
+def grade_free_cash_retention(value: float | None) -> int | None:
+    if value is None:
+        return None
+    if value >= 0.65:
+        return 10
+    if value >= 0.40:
+        return 8
+    if value >= 0.15:
+        return 6
+    if value >= 0:
+        return 4
+    return 2
+
+
+def grade_governance_events(risk_count: int, watch_count: int, covered: bool) -> int | None:
+    if not covered:
+        return None
+    if risk_count >= 3:
+        return 1
+    if risk_count == 2:
+        return 2
+    if risk_count == 1:
+        return 4
+    if watch_count >= 3:
+        return 5
+    if watch_count:
+        return 6
+    # Absence of a title-level warning is not proof of perfect governance.
+    return 8
 
 
 def grade_lockup_count(count: int | None) -> int | None:
@@ -3224,6 +3620,254 @@ def annual_operating_cash_flow(record: dict[str, Any]) -> float | None:
     return value if value is not None else first_matching_in_record(record, ["经营活动", "现金流量净额"])
 
 
+CAPITAL_ALLOCATION_PROFILES = {
+    "software_light_asset": {
+        "name": "轻资产资本配置",
+        "capital_weights": {"retained": 0.45, "free_cash": 0.20, "goodwill": 0.35},
+    },
+    "manufacturing_growth": {
+        "name": "制造扩张资本配置",
+        "capital_weights": {"retained": 0.30, "free_cash": 0.45, "goodwill": 0.25},
+    },
+    "cyclical": {
+        "name": "周期纪律资本配置",
+        "capital_weights": {"retained": 0.25, "free_cash": 0.55, "goodwill": 0.20},
+    },
+    "construction_infrastructure": {
+        "name": "重资产资本配置",
+        "capital_weights": {"retained": 0.25, "free_cash": 0.55, "goodwill": 0.20},
+    },
+    "utility_dividend": {
+        "name": "公用分红资本配置",
+        "capital_weights": {"retained": 0.20, "free_cash": 0.55, "goodwill": 0.25},
+    },
+    "financial": {
+        "name": "金融资本与股东回报",
+        "capital_weights": {"retained": 0.60, "free_cash": 0.0, "goodwill": 0.40},
+    },
+    "default": {
+        "name": "均衡资本配置",
+        "capital_weights": {"retained": 0.35, "free_cash": 0.35, "goodwill": 0.30},
+    },
+}
+
+
+def governance_capital_card(
+    income_statement: list[dict[str, Any]],
+    balance_sheet: list[dict[str, Any]],
+    cash_flow: list[dict[str, Any]],
+    extended: dict[str, Any],
+    company_type_id: str,
+) -> dict[str, Any]:
+    annual_income = annual_records(income_statement)[:5]
+    annual_balance = annual_records(balance_sheet)[:5]
+    annual_cash = annual_records(cash_flow)[:5]
+    profile = CAPITAL_ALLOCATION_PROFILES.get(company_type_id, CAPITAL_ALLOCATION_PROFILES["default"])
+
+    profit_values = [
+        first_existing_in_record(row, ["归属于母公司所有者的净利润", "归属于母公司的净利润", "净利润"])
+        for row in annual_income
+    ]
+    retained_values = [first_existing_in_record(row, ["未分配利润"]) for row in annual_balance]
+    share_values = [first_existing_in_record(row, ["实收资本(或股本)", "股本"]) for row in annual_balance]
+    latest_balance = annual_balance[0] if annual_balance else {}
+    latest_equity = first_existing_in_record(
+        latest_balance,
+        ["归属于母公司股东权益合计", "归属于母公司所有者权益合计", "所有者权益(或股东权益)合计", "所有者权益合计"],
+    )
+    latest_goodwill = first_existing_in_record(latest_balance, ["商誉"])
+    capex_values = [
+        first_existing_in_record(
+            row,
+            [
+                "购建固定资产、无形资产和其他长期资产所支付的现金",
+                "购建固定资产、无形资产和其他长期资产支付的现金",
+            ],
+        )
+        for row in annual_cash
+    ]
+    ocf_values = [annual_operating_cash_flow(row) for row in annual_cash]
+    valid_capex = [abs(value) for value in capex_values if value is not None]
+    valid_ocf = [value for value in ocf_values if value is not None]
+    cumulative_capex = sum(valid_capex) if valid_capex else None
+    cumulative_ocf = sum(valid_ocf) if valid_ocf else None
+    free_cash_retention = (
+        (cumulative_ocf - cumulative_capex) / cumulative_ocf
+        if cumulative_ocf is not None and cumulative_ocf > 0 and cumulative_capex is not None
+        else None
+    )
+
+    latest_profit = next((value for value in profit_values if value is not None), None)
+    oldest_profit = next((value for value in reversed(profit_values) if value is not None), None)
+    latest_retained = next((value for value in retained_values if value is not None), None)
+    oldest_retained = next((value for value in reversed(retained_values) if value is not None), None)
+    retained_increase = (
+        latest_retained - oldest_retained
+        if latest_retained is not None and oldest_retained is not None
+        else None
+    )
+    profit_increase = (
+        latest_profit - oldest_profit
+        if latest_profit is not None and oldest_profit is not None
+        else None
+    )
+    retained_profit_conversion = (
+        profit_increase / retained_increase
+        if retained_increase is not None and retained_increase > 0 and profit_increase is not None
+        else None
+    )
+    latest_shares = next((value for value in share_values if value is not None), None)
+    oldest_shares = next((value for value in reversed(share_values) if value is not None), None)
+    dilution_rate = (
+        latest_shares / oldest_shares - 1
+        if latest_shares is not None and oldest_shares not in (None, 0)
+        else None
+    )
+    goodwill_equity_ratio = (
+        latest_goodwill / latest_equity
+        if latest_goodwill is not None and latest_equity not in (None, 0)
+        else None
+    )
+
+    current_year = date.today().year
+    dividend_years = {
+        int(str(item.get("date") or "")[:4])
+        for item in extended.get("dividends") or []
+        if str(item.get("date") or "")[:4].isdigit()
+        and current_year - 4 <= int(str(item.get("date") or "")[:4]) <= current_year
+        and (to_float(item.get("bonus_rmb")) or 0) > 0
+    }
+    dividend_coverage_available = bool(extended.get("dividends"))
+    dividend_year_count = len(dividend_years) if dividend_coverage_available else None
+
+    qualitative = build_qualitative_evidence(extended)
+    governance_categories = {
+        "监管处罚",
+        "监管/法律",
+        "诉讼纠纷",
+        "担保风险",
+        "股权质押",
+        "交易所问询",
+        "关联交易",
+    }
+    governance_items = [
+        item for item in qualitative.get("items") or [] if item.get("category") in governance_categories
+    ]
+    governance_risk_count = sum(1 for item in governance_items if item.get("sentiment") == "risk")
+    governance_watch_count = sum(1 for item in governance_items if item.get("sentiment") == "watch")
+    governance_covered = bool(extended.get("announcements"))
+
+    retained_score = grade_retained_profit_conversion(retained_profit_conversion)
+    free_cash_score = grade_free_cash_retention(free_cash_retention)
+    goodwill_score = grade_lower(goodwill_equity_ratio * 100 if goodwill_equity_ratio is not None else None, 10, 35)
+    capital_weights = profile["capital_weights"]
+    capital_efficiency_score = weighted_grade_available(
+        [
+            (retained_score, capital_weights["retained"]),
+            (free_cash_score, capital_weights["free_cash"]),
+            (goodwill_score, capital_weights["goodwill"]),
+        ]
+    )
+    dilution_score = grade_dilution_rate(dilution_rate)
+    dividend_score = grade_dividend_years(dividend_year_count)
+    shareholder_score = weighted_grade_available([(dilution_score, 0.55), (dividend_score, 0.45)])
+    governance_score = grade_governance_events(governance_risk_count, governance_watch_count, governance_covered)
+    capital_metric_names = ["留存利润增量回报代理", "商誉/归母净资产"]
+    if capital_weights["free_cash"] > 0:
+        capital_metric_names.insert(0, "资本开支后自由现金保留率")
+    rule_components = [
+        {
+            "id": "capital_efficiency",
+            "name": "资本配置效率",
+            "weight": 0.40,
+            "score": capital_efficiency_score,
+            "metric_names": capital_metric_names,
+        },
+        {
+            "id": "shareholder_protection",
+            "name": "股东利益保护",
+            "weight": 0.25,
+            "score": shareholder_score,
+            "metric_names": ["近五年股本变化", "近五年有分红年份"],
+        },
+        {
+            "id": "governance_compliance",
+            "name": "治理规范性",
+            "weight": 0.20,
+            "score": governance_score,
+            "metric_names": ["治理事件记录"],
+        },
+        {
+            "id": "strategy_execution",
+            "name": "战略执行能力",
+            "weight": 0.15,
+            "score": None,
+            "metric_names": [],
+        },
+    ]
+    rule_score = weighted_grade_available(
+        [(component["score"], component["weight"]) for component in rule_components]
+    )
+    data_span = annual_period_label(income_statement, 5)
+    governance_status = (
+        f"风险线索{governance_risk_count}条、观察线索{governance_watch_count}条"
+        if governance_covered
+        else "公告材料不足"
+    )
+    return {
+        "id": "governance_capital",
+        "name": "治理与资本配置",
+        "method": f"{profile['name']}规则评分",
+        "score": rule_score,
+        "confidence": confidence_from_data(sum(item["score"] is not None for item in rule_components), 4),
+        "metrics": {
+            "近五年资本开支/经营现金流": metric(
+                cumulative_capex / cumulative_ocf * 100
+                if cumulative_capex is not None and cumulative_ocf not in (None, 0)
+                else None,
+                "%",
+                source=data_span,
+            ),
+            "资本开支后自由现金保留率": metric(
+                free_cash_retention * 100 if free_cash_retention is not None else None,
+                "%",
+                source=data_span,
+            ),
+            "留存利润增量回报代理": metric(
+                retained_profit_conversion * 100 if retained_profit_conversion is not None else None,
+                "%",
+                source=data_span,
+            ),
+            "近五年股本变化": metric(
+                dilution_rate * 100 if dilution_rate is not None else None,
+                "%",
+                source=data_span,
+            ),
+            "近五年有分红年份": metric(dividend_year_count, "年", digits=0, source=f"{current_year - 4}-{current_year}"),
+            "商誉/归母净资产": metric(
+                goodwill_equity_ratio * 100 if goodwill_equity_ratio is not None else None,
+                "%",
+                source=latest_annual_label(balance_sheet),
+            ),
+            "治理事件记录": text_metric(governance_status, source="公告标题与事件材料"),
+        },
+        "governance_components": rule_components,
+        "evidence": [
+            f"公司使用{profile['name']}，规则只评价已发生的资本配置结果、股东利益保护和治理事实。",
+            "战略一致性、并购逻辑、扩产纪律和管理层纠错能力由AI结合多年材料评价。",
+            "当前股息率不在本模块重复计分；这里只评价多年分红连续性。",
+        ]
+        + grade_notes(
+            [
+                ("资本配置效率", capital_efficiency_score),
+                ("股东利益保护", shareholder_score),
+                ("治理规范性", governance_score),
+            ]
+        ),
+        "review_required": any(component["score"] is None for component in rule_components),
+    }
+
+
 def financial_subtype(income_statement: list[dict[str, Any]], balance_sheet: list[dict[str, Any]]) -> str:
     latest_income = latest_annual_record(income_statement)
     latest_balance = latest_annual_record(balance_sheet)
@@ -3498,6 +4142,13 @@ def build_financial_scorecards(
     valuation_score = weighted_grade([(score, weight) for _, score, weight in valuation_grade_items])
     risk_score = weighted_grade([(score, weight) for _, score, weight in risk_grade_items])
     risk_alert = risk_alert_from_items(risk_grade_items)
+    governance_card = governance_capital_card(
+        income_statement,
+        balance_sheet,
+        cash_flow,
+        extended,
+        "financial",
+    )
 
     return [
         {
@@ -3571,6 +4222,7 @@ def build_financial_scorecards(
             ),
             "review_required": quote.get("pb") is None or roe_latest is None,
         },
+        governance_card,
         {
             "id": "risk",
             "name": "金融风险雷达",
@@ -3904,17 +4556,12 @@ def build_scorecards(
             (f"PE 不高于 {safe_round(thresholds['pe_max'] * 1.5)} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"] * 1.5),
             ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
             ("PE/收入增长比不高于 5", None if quote.get("pe_ttm") is None or software_growth_anchor is None else quote.get("pe_ttm") > 0 and software_growth_anchor > 0 and (pe_growth_ratio or 999) < 5),
-            (f"多年毛利率不低于 {safe_round(thresholds['gross_margin'])}%", None if annual_gross_margin_avg is None else annual_gross_margin_avg > thresholds["gross_margin"]),
-            (f"多年现金利润比不低于 {safe_round(thresholds['cash_profit'])} 倍", None if annual_cash_profit_avg is None else annual_cash_profit_avg > thresholds["cash_profit"]),
-            ("盈利为正", None if quote.get("pe_ttm") is None else quote["pe_ttm"] > 0),
         ]
         valuation_grade_items = [
-            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"], thresholds["pe_max"] * 2), 0.75),
-            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.35),
-            ("PE/收入增长比", grade_pe_growth_ratio(to_float(quote.get("pe_ttm")), software_growth_anchor, 3.0, 6.0), 1.55),
-            ("多年毛利率", grade_higher(annual_gross_margin_avg, thresholds["gross_margin"]), 0.75),
-            ("多年现金利润比", grade_higher(annual_cash_profit_avg, thresholds["cash_profit"]), 0.8),
-            ("盈利为正", grade_positive_flag(quote.get("pe_ttm")), 0.7),
+            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"], thresholds["pe_max"] * 2), 0.35),
+            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
+            ("PE/收入增长比", grade_pe_growth_ratio(to_float(quote.get("pe_ttm")), software_growth_anchor, 3.0, 6.0), 0.65),
+            ("股息率", grade_higher(dividend_yield, 1.5), 1.0),
         ]
         valuation_method = "软件轻资产估值规则"
     elif company_type_id == "manufacturing_growth":
@@ -3926,11 +4573,11 @@ def build_scorecards(
             ("盈利为正", None if quote.get("pe_ttm") is None else quote["pe_ttm"] > 0),
         ]
         valuation_grade_items = [
-            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 1.0),
-            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.2),
-            ("PE/增长比", grade_positive_lower(pe_growth_ratio, 1.5, 3), 1.2),
-            ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.35, 0.7), 0.8),
-            ("盈利为正", grade_positive_flag(quote.get("pe_ttm")), 0.8),
+            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.35),
+            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
+            ("PE/增长比", grade_positive_lower(pe_growth_ratio, 1.5, 3), 0.45),
+            ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.35, 0.7), 0.20),
+            ("股息率", grade_higher(dividend_yield, 1.5), 1.0),
         ]
         valuation_method = "成长估值规则"
     elif company_type_id == "healthcare":
@@ -3941,10 +4588,11 @@ def build_scorecards(
             ("PB/ROE 不高于 0.6", None if pb_roe_ratio is None else pb_roe_ratio < 0.6),
         ]
         valuation_grade_items = [
-            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 1.0),
-            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.2),
-            ("PE/增长比", grade_positive_lower(pe_growth_ratio, 1.8, 3.5), 1.2),
-            ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.4, 0.8), 0.8),
+            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.35),
+            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
+            ("PE/增长比", grade_positive_lower(pe_growth_ratio, 1.8, 3.5), 0.45),
+            ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.4, 0.8), 0.20),
+            ("股息率", grade_higher(dividend_yield, 1.5), 1.0),
         ]
         valuation_method = "医药估值规则"
     elif company_type_id == "cyclical":
@@ -3955,10 +4603,10 @@ def build_scorecards(
             (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
         ]
         valuation_grade_items = [
-            ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 1.2),
-            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.9),
-            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.2),
-            ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 0.8),
+            ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 0.70),
+            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.30),
+            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
+            ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.0),
         ]
         valuation_method = "周期估值规则"
     elif company_type_id == "construction_infrastructure":
@@ -3969,10 +4617,10 @@ def build_scorecards(
             (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
         ]
         valuation_grade_items = [
-            ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 1.2),
-            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.9),
-            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.2),
-            ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 0.8),
+            ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 0.65),
+            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.35),
+            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
+            ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.0),
         ]
         valuation_method = "地产基建估值规则"
     elif company_type_id in ("consumer_brand", "utility_dividend"):
@@ -3981,13 +4629,11 @@ def build_scorecards(
                 (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
                 (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
                 ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
-                (f"年报现金利润比不低于 {safe_round(thresholds['cash_profit'])} 倍", None if cash_profit_ratio is None else cash_profit_ratio > thresholds["cash_profit"]),
             ]
             valuation_grade_items = [
-                ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.3),
+                ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.0),
                 ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 1.0),
-                ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.1),
-                ("现金利润比", grade_higher(cash_profit_ratio, thresholds["cash_profit"]), 1.0),
+                ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
             ]
             valuation_method = "公用分红估值规则"
         else:
@@ -3999,11 +4645,11 @@ def build_scorecards(
                 ("PB/ROE 不高于 0.4", None if pb_roe_ratio is None else pb_roe_ratio < 0.4),
             ]
             valuation_grade_items = [
-                ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.9),
-                ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.2),
-                ("PE/增长比", grade_positive_lower(pe_growth_ratio, 2.0, 4.0), 1.1),
-                ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 0.8),
-                ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.3, 0.6), 0.8),
+                ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.35),
+                ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
+                ("PE/增长比", grade_positive_lower(pe_growth_ratio, 2.0, 4.0), 0.40),
+                ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.0),
+                ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.3, 0.6), 0.25),
             ]
             valuation_method = "品牌估值规则"
     else:
@@ -4014,14 +4660,64 @@ def build_scorecards(
             (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
         ]
         valuation_grade_items = [
-            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 1.0),
-            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.1),
-            ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 1.0),
-            ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 0.8),
+            ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.60),
+            ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
+            ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 0.40),
+            ("股息率", grade_higher(dividend_yield, max(thresholds["dividend_yield"], 1.5)), 1.0),
         ]
         valuation_method = "通用估值规则"
-    valuation_available = sum(passed is not None for _, passed in valuation_checks)
-    valuation_score = weighted_grade([(score, weight) for _, score, weight in valuation_grade_items])
+    valuation_item_scores = {label: score for label, score, _ in valuation_grade_items}
+    if company_type_id == "software_light_asset":
+        current_match_items = [("PE", 0.35), ("PE/收入增长比", 0.65)]
+    elif company_type_id in ("manufacturing_growth", "healthcare"):
+        current_match_items = [("PE", 0.35), ("PE/增长比", 0.45), ("PB/ROE", 0.20)]
+    elif company_type_id == "cyclical":
+        current_match_items = [("PB", 0.70), ("PE", 0.30)]
+    elif company_type_id == "construction_infrastructure":
+        current_match_items = [("PB", 0.65), ("PE", 0.35)]
+    elif company_type_id == "utility_dividend":
+        current_match_items = [("PB", 1.0)]
+    elif company_type_id == "consumer_brand":
+        current_match_items = [("PE", 0.35), ("PE/增长比", 0.40), ("PB/ROE", 0.25)]
+    else:
+        current_match_items = [("PE", 0.60), ("PB", 0.40)]
+    current_match_score = weighted_grade_available(
+        [(valuation_item_scores.get(label), weight) for label, weight in current_match_items]
+    )
+    valuation_components = [
+        {
+            "id": "historical_position",
+            "name": "历史估值位置",
+            "weight": 0.30,
+            "score": valuation_item_scores.get("PE历史分位"),
+            "metric_names": ["PE历史分位"],
+        },
+        {
+            "id": "current_growth_match",
+            "name": "当前估值与增长匹配",
+            "weight": 0.30,
+            "score": current_match_score,
+            "metric_names": [label for label, _ in current_match_items],
+        },
+        {
+            "id": "forward_valuation",
+            "name": "前瞻估值",
+            "weight": 0.25,
+            "score": None,
+            "metric_names": [],
+        },
+        {
+            "id": "shareholder_return",
+            "name": "股东现金回报",
+            "weight": 0.15,
+            "score": valuation_item_scores.get("股息率"),
+            "metric_names": ["股息率估算"],
+        },
+    ]
+    valuation_available = sum(component["score"] is not None for component in valuation_components)
+    valuation_score = weighted_grade_available(
+        [(component["score"], component["weight"]) for component in valuation_components]
+    )
     profit_route_invalid = False
     valuation_redline_notes: list[str] = []
     pe_ttm_value = to_float(quote.get("pe_ttm"))
@@ -4063,6 +4759,13 @@ def build_scorecards(
     ]
     risk_score = weighted_grade([(score, weight) for _, score, weight in risk_grade_items])
     risk_alert = risk_alert_from_items(risk_grade_items)
+    governance_card = governance_capital_card(
+        income_statement,
+        balance_sheet,
+        cash_flow,
+        extended,
+        company_type_id,
+    )
 
     return [
         {
@@ -4131,7 +4834,7 @@ def build_scorecards(
             "name": "估值安全垫",
             "method": valuation_method.replace("规则", "分档"),
             "score": valuation_score,
-            "confidence": confidence_from_data(valuation_available, len(valuation_checks)),
+            "confidence": confidence_from_data(valuation_available, len(valuation_components)),
             "metrics": {
                 "PE TTM": metric(quote.get("pe_ttm"), "倍", source=quote_label),
                 "PE历史分位": metric(pe_history_percentile, "%", source=pe_history.get("label", "")),
@@ -4146,14 +4849,17 @@ def build_scorecards(
                 "PB/ROE": metric(pb_roe_ratio, "倍", source=latest_annual_income_label),
                 "总市值": metric(quote.get("market_cap_yi"), "亿", source=quote_label),
             },
+            "valuation_components": valuation_components,
             "evidence": [
                 f"公司类型：{company_type['name']}，PE 阈值为 {safe_round(thresholds['pe_max'])} 倍。",
-                "只使用估值和分红指标，不参与财报质量判断。",
+                "估值只评价当前价格，不重复评价财务质量；缺失维度不扣分，权重按可用维度重新分配。",
+                "前瞻估值暂由AI基于研报和最新报表解释，不使用未经结构化验证的预测数字参与规则分。",
             ]
             + valuation_redline_notes
             + grade_notes(valuation_note_items),
             "review_required": dividend_yield is None or profit_route_invalid,
         },
+        governance_card,
         {
             "id": "risk",
             "name": "风险雷达",
@@ -5305,13 +6011,13 @@ def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, An
     return result
 
 
-V2_RUBRIC_VERSION = "v2.4.4"
+V2_RUBRIC_VERSION = "v2.6.2"
 V2_DIMENSION_WEIGHTS = {
     "financial_resilience": 0.20,
     "moat_quality": 0.25,
     "growth_potential": 0.20,
     "valuation_safety": 0.20,
-    "investment_stability": 0.15,
+    "governance_capital": 0.15,
 }
 
 
@@ -5335,7 +6041,7 @@ def compact_score_card(card: dict[str, Any]) -> dict[str, Any]:
             }
         else:
             metrics[key] = value
-    return {
+    compact = {
         "id": card.get("id"),
         "name": card.get("name"),
         "score": card.get("risk_score") if card.get("id") == "risk" else card.get("score"),
@@ -5344,6 +6050,11 @@ def compact_score_card(card: dict[str, Any]) -> dict[str, Any]:
         "evidence": (card.get("evidence") or [])[:6],
         "risk_reasons": card.get("risk_reasons") or [],
     }
+    if card.get("id") == "valuation_safety":
+        compact["valuation_components"] = card.get("valuation_components") or []
+    if card.get("id") == "governance_capital":
+        compact["governance_components"] = card.get("governance_components") or []
+    return compact
 
 
 def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
@@ -5352,7 +6063,7 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
         "不得补充输入之外的事实，不得给买入卖出建议。输出必须是严格JSON。"
     )
     user = {
-        "task": "请对护城河质量、增长潜力、投资稳健性给出AI证据分；同时对财务抗压性、护城河质量、增长潜力给出表格点评和总分解释。",
+        "task": "请对护城河质量、增长潜力、治理与资本配置给出AI证据分；同时对五个维度给出对应的表格点评和总结。",
         "rubric_version": V2_RUBRIC_VERSION,
         "score_scale": {
             "10": "证据充分且方向非常强",
@@ -5370,8 +6081,19 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
             "增长潜力必须先识别核心产品/业务线；历史拆解优先使用年报披露的分产品/分行业收入、毛利率、毛利额/利润线索，缺失时明确写“材料未披露”，不得猜数。",
             "增长潜力的未来判断只做未来1-3年的区间/方向判断，不输出确定性单点预测；必须写清依据、风险和置信度。",
             "分产品利润默认按毛利额或利润贡献线索理解；除非输入材料明确披露产品级净利润，否则不得声称已取得分产品净利润。",
-            "投资稳健性高分表示持有更稳，低分表示风险大；需要结合规则红线、公告事件、政策监管、客户集中、周期波动等。",
+            "治理与资本配置只评价管理层如何使用股东资金、保护股东利益、遵守治理规范并执行长期战略，不评价股票价格，也不把一般外部风险混入该分数。",
+            "治理与资本配置必须结合近五年资本开支、自由现金流、留存利润转化、股本变化、分红连续性、商誉、回购、并购、募集资金、关联交易、处罚和管理层承诺兑现情况。",
+            "“留存利润增量回报代理”的口径是近五年净利润增量除以未分配利润增量，只用于观察留存资金对应的盈利改善，不代表实际投资回报率，也不等于股东现金回报。",
+            "不得仅凭“留存利润增量回报代理”推断资金已投向高回报项目或已返还股东；项目用途必须由年报、公告或研报材料单独支持。",
+            "公告标题或输入材料未发现处罚、关联交易、资金占用等事件时，只能写“当前材料未发现”，不得断言公司不存在该事项或治理完全合规。",
+            "当前股息率属于估值安全垫；治理与资本配置只能评价多年分红政策的连续性、可持续性和公平性，不得重复评价当前股息率。",
+            "不能因为没有发现负面公告就给治理满分；证据不足时保持中性，并明确指出缺少审计意见、关联交易、回购用途或项目兑现材料。",
+            "政策、地缘、客户集中、技术替代、诉讼等重大风险应放入risk_alerts；除非它直接反映治理失职，否则不作为治理与资本配置的普通扣分项。",
             "估值安全垫和财务抗压性不由AI重新打分，只由规则分决定。",
+            "估值安全垫只评价当前价格是否划算，不得把品牌、毛利率、资产负债率等公司质量再次作为估值加减分理由。",
+            "估值安全垫点评必须覆盖历史估值位置、当前估值与增长匹配、前瞻估值、股东现金回报四个维度；没有可靠预测数字时明确写材料不足，不得编造预测PE、EPS或目标价。",
+            "前瞻估值需要优先使用多篇研报的盈利预测与估值专题、最新一期季报/半年报经营变化；区分盈利预测本身和估值倍数假设。",
+            "估值情景只输出悲观、基准、乐观三种定性或区间判断，并分别写清触发条件、估值含义和主要风险，不得给出买入卖出建议。",
             "财务抗压性只做解释，不重新打分：逐项解释核心指标数值形成原因、该数值对偿债/现金流安全的含义，以及它为什么支撑或拖累规则总分。",
             "财务抗压性点评的metric必须使用payload.rule_cards.financial_resilience.metrics里的指标名称；comment不能只复述数值，必须结合公司类型、商业模式、年报专题、研报专题、公告/事件材料解释这些指标为什么会形成。",
             "财务抗压性总结必须回答：抗压能力来自财务结构还是商业模式；哪些经营压力可能破坏这种抗压性；当前分数为什么合理。",
@@ -5423,9 +6145,39 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
                     }
                 ],
             },
+            "valuation_safety_review": {
+                "summary": "120字以内，解释估值安全垫规则总分、主要支撑和最关键的估值假设",
+                "metric_comments": [
+                    {
+                        "dimension": "历史估值位置/当前估值与增长匹配/前瞻估值/股东现金回报",
+                        "status": "相关数值、估值状态或材料不足",
+                        "comment": "60字以内，解释该维度为何支持或削弱估值安全垫",
+                    }
+                ],
+                "scenarios": [
+                    {
+                        "scenario": "悲观/基准/乐观",
+                        "trigger": "该情景成立的经营或盈利条件",
+                        "valuation_view": "该情景下当前估值的安全程度",
+                        "risk": "最关键的不确定性",
+                    }
+                ],
+            },
+            "governance_capital_review": {
+                "summary": "120字以内，解释治理与资本配置总分、资本使用效率和管理层行为质量",
+                "metric_comments": [
+                    {
+                        "dimension": "资本配置效率/股东利益保护/治理规范性/战略执行能力",
+                        "status": "相关数值、事实或材料不足",
+                        "comment": "60字以内，解释该维度为何支持或削弱长期股东价值",
+                    }
+                ],
+                "red_flags": ["重大治理红线；没有则返回空数组，最多3条"],
+                "tracking": ["未来需要持续跟踪的资本配置或治理事项，最多3条"],
+            },
             "dimensions": [
                 {
-                    "id": "moat_quality/growth_potential/investment_stability",
+                    "id": "moat_quality/growth_potential/governance_capital",
                     "ai_score": "1-10整数",
                     "reason": "一句话解释",
                     "evidence": ["关键证据，最多3条"],
@@ -5444,7 +6196,7 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
 
 def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
     raw_dimensions = raw.get("dimensions") if isinstance(raw.get("dimensions"), list) else []
-    allowed = {"moat_quality", "growth_potential", "investment_stability"}
+    allowed = {"moat_quality", "growth_potential", "governance_capital"}
     dimensions: dict[str, Any] = {}
     for item in raw_dimensions:
         if not isinstance(item, dict):
@@ -5543,6 +6295,83 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    valuation_review_raw = raw.get("valuation_safety_review") if isinstance(raw.get("valuation_safety_review"), dict) else {}
+    valuation_comments = []
+    raw_valuation_comments = (
+        valuation_review_raw.get("metric_comments")
+        if isinstance(valuation_review_raw.get("metric_comments"), list)
+        else []
+    )
+    allowed_valuation_dimensions = {
+        "历史估值位置",
+        "当前估值与增长匹配",
+        "前瞻估值",
+        "股东现金回报",
+    }
+    for item in raw_valuation_comments:
+        if not isinstance(item, dict):
+            continue
+        dimension = str(item.get("dimension") or "").strip()
+        comment = str(item.get("comment") or "").strip()
+        if dimension not in allowed_valuation_dimensions or not comment:
+            continue
+        valuation_comments.append(
+            {
+                "dimension": dimension,
+                "status": str(item.get("status") or "")[:140],
+                "comment": comment[:180],
+            }
+        )
+
+    valuation_scenarios = []
+    raw_valuation_scenarios = (
+        valuation_review_raw.get("scenarios")
+        if isinstance(valuation_review_raw.get("scenarios"), list)
+        else []
+    )
+    for item in raw_valuation_scenarios:
+        if not isinstance(item, dict):
+            continue
+        scenario = str(item.get("scenario") or "").strip()
+        if scenario not in {"悲观", "基准", "乐观"}:
+            continue
+        valuation_scenarios.append(
+            {
+                "scenario": scenario,
+                "trigger": str(item.get("trigger") or "")[:180],
+                "valuation_view": str(item.get("valuation_view") or "")[:180],
+                "risk": str(item.get("risk") or "")[:160],
+            }
+        )
+
+    governance_review_raw = raw.get("governance_capital_review") if isinstance(raw.get("governance_capital_review"), dict) else {}
+    governance_comments = []
+    raw_governance_comments = (
+        governance_review_raw.get("metric_comments")
+        if isinstance(governance_review_raw.get("metric_comments"), list)
+        else []
+    )
+    allowed_governance_dimensions = {
+        "资本配置效率",
+        "股东利益保护",
+        "治理规范性",
+        "战略执行能力",
+    }
+    for item in raw_governance_comments:
+        if not isinstance(item, dict):
+            continue
+        dimension = str(item.get("dimension") or "").strip()
+        comment = str(item.get("comment") or "").strip()
+        if dimension not in allowed_governance_dimensions or not comment:
+            continue
+        governance_comments.append(
+            {
+                "dimension": dimension,
+                "status": str(item.get("status") or "")[:160],
+                "comment": comment[:180],
+            }
+        )
+
     return {
         "overall": str(raw.get("overall") or "")[:220],
         "financial_resilience_review": {
@@ -5557,6 +6386,17 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
             "summary": str(growth_review_raw.get("summary") or "")[:240],
             "historical_rows": historical_rows[:8],
             "forecast_rows": forecast_rows[:8],
+        },
+        "valuation_safety_review": {
+            "summary": str(valuation_review_raw.get("summary") or "")[:240],
+            "metric_comments": valuation_comments[:4],
+            "scenarios": valuation_scenarios[:3],
+        },
+        "governance_capital_review": {
+            "summary": str(governance_review_raw.get("summary") or "")[:240],
+            "metric_comments": governance_comments[:4],
+            "red_flags": [str(x)[:180] for x in (governance_review_raw.get("red_flags") or [])[:3]],
+            "tracking": [str(x)[:180] for x in (governance_review_raw.get("tracking") or [])[:3]],
         },
         "dimensions": dimensions,
         "risk_alerts": [str(x)[:160] for x in (raw.get("risk_alerts") or [])[:5]],
@@ -5642,7 +6482,7 @@ def v2_ai_payload(
 ) -> dict[str, Any]:
     cards = {
         card_id: compact_score_card(score_card_by_id(research, card_id))
-        for card_id in ["financial_resilience", "growth", "moat_proxy", "valuation_safety", "risk"]
+        for card_id in ["financial_resilience", "growth", "moat_proxy", "valuation_safety", "governance_capital", "risk"]
     }
     return {
         "company": research.get("company") or {},
@@ -5829,6 +6669,108 @@ def growth_forecast_rows(growth_review: dict[str, Any]) -> list[dict[str, str]]:
     ]
 
 
+def valuation_analysis_rows(valuation_card: dict[str, Any], valuation_review: dict[str, Any]) -> list[dict[str, Any]]:
+    review_rows = (valuation_review.get("metric_comments") or []) if isinstance(valuation_review, dict) else []
+    review_by_dimension = {
+        str(item.get("dimension") or ""): item
+        for item in review_rows
+        if isinstance(item, dict) and item.get("dimension")
+    }
+    metrics = valuation_card.get("metrics") or {}
+    metric_aliases = {
+        "PE": "PE TTM",
+        "股息率": "股息率估算",
+    }
+    rows = []
+    for component in valuation_card.get("valuation_components") or []:
+        if not isinstance(component, dict):
+            continue
+        name = str(component.get("name") or "")
+        ai_item = review_by_dimension.get(name) or {}
+        metric_texts = []
+        for metric_name in component.get("metric_names") or []:
+            display_name = metric_aliases.get(metric_name, metric_name)
+            value = metrics.get(display_name)
+            display = metric_display_text(value)
+            if display != "-":
+                metric_texts.append(f"{display_name} {display}")
+        status = str(ai_item.get("status") or "").strip()
+        if not status:
+            status = "；".join(metric_texts) if metric_texts else "材料不足，暂不参与规则分"
+        rows.append(
+            {
+                "dimension": name,
+                "status": status,
+                "comment": str(ai_item.get("comment") or "").strip(),
+                "score": component.get("score"),
+                "weight": component.get("weight"),
+            }
+        )
+    return rows
+
+
+def valuation_scenario_rows(valuation_review: dict[str, Any]) -> list[dict[str, str]]:
+    scenarios = (valuation_review.get("scenarios") or []) if isinstance(valuation_review, dict) else []
+    if isinstance(scenarios, list) and scenarios:
+        return [item for item in scenarios if isinstance(item, dict)][:3]
+    return [
+        {
+            "scenario": "悲观",
+            "trigger": "生成AI解读后显示盈利低于预期的触发条件",
+            "valuation_view": "待判断",
+            "risk": "材料不足",
+        },
+        {
+            "scenario": "基准",
+            "trigger": "生成AI解读后显示市场一致预期成立的条件",
+            "valuation_view": "待判断",
+            "risk": "材料不足",
+        },
+        {
+            "scenario": "乐观",
+            "trigger": "生成AI解读后显示增长超预期的触发条件",
+            "valuation_view": "待判断",
+            "risk": "材料不足",
+        },
+    ]
+
+
+def governance_analysis_rows(
+    governance_card: dict[str, Any],
+    governance_review: dict[str, Any],
+) -> list[dict[str, Any]]:
+    review_rows = (governance_review.get("metric_comments") or []) if isinstance(governance_review, dict) else []
+    review_by_dimension = {
+        str(item.get("dimension") or ""): item
+        for item in review_rows
+        if isinstance(item, dict) and item.get("dimension")
+    }
+    metrics = governance_card.get("metrics") or {}
+    rows = []
+    for component in governance_card.get("governance_components") or []:
+        if not isinstance(component, dict):
+            continue
+        name = str(component.get("name") or "")
+        ai_item = review_by_dimension.get(name) or {}
+        metric_texts = []
+        for metric_name in component.get("metric_names") or []:
+            display = metric_display_text(metrics.get(metric_name))
+            if display != "-":
+                metric_texts.append(f"{metric_name} {display}")
+        status = str(ai_item.get("status") or "").strip()
+        if not status:
+            status = "；".join(metric_texts) if metric_texts else "需要AI结合多年材料判断"
+        rows.append(
+            {
+                "dimension": name,
+                "status": status,
+                "comment": str(ai_item.get("comment") or "").strip(),
+                "score": component.get("score"),
+            }
+        )
+    return rows
+
+
 def metric_display_text(value: Any) -> str:
     if not isinstance(value, dict):
         return str(value) if value not in (None, "") else "-"
@@ -5841,9 +6783,15 @@ def metric_display_text(value: Any) -> str:
     return f"{raw_value}{unit}"
 
 
-def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False) -> dict[str, Any]:
+def build_v2_score(
+    code: str,
+    *,
+    generate_ai: bool = False,
+    force: bool = False,
+    schedule_updates: bool = True,
+) -> dict[str, Any]:
     normalized = normalize_code(code)
-    research = build_research(normalized)
+    research = build_research(normalized, schedule_updates=schedule_updates)
     cards = {card.get("id"): card for card in research.get("scores", [])}
     ai_result = None
     cached = read_cache(normalized, "ai_v2_score", allow_stale=False)
@@ -5858,11 +6806,14 @@ def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False)
     financial_ai_review = ai_score.get("financial_resilience_review") or {}
     moat_ai_review = ai_score.get("moat_quality_review") or {}
     growth_ai_review = ai_score.get("growth_potential_review") or {}
+    valuation_ai_review = ai_score.get("valuation_safety_review") or {}
+    governance_ai_review = ai_score.get("governance_capital_review") or {}
 
     financial_card = cards.get("financial_resilience", {})
     moat_card = cards.get("moat_proxy", {})
     growth_card = cards.get("growth", {})
     valuation_card = cards.get("valuation_safety", {})
+    governance_card = cards.get("governance_capital", {})
     risk_card = cards.get("risk", {})
 
     dimensions = [
@@ -5901,19 +6852,20 @@ def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False)
             name="估值安全垫",
             method="类型化估值规则评分",
             rule_score=card_score(valuation_card),
+            ai_item=valuation_ai_review,
             rule_weight=1.0,
             metrics=valuation_card.get("metrics") or {},
             evidence=(valuation_card.get("evidence") or [])[:4],
         ),
         v2_dimension(
-            dimension_id="investment_stability",
-            name="投资稳健性",
-            method="客观风险50% + AI风险稳健性50%",
-            rule_score=card_score(risk_card, risk=True),
-            ai_item=ai_dimensions.get("investment_stability"),
-            rule_weight=0.5,
-            metrics=risk_card.get("metrics") or {},
-            evidence=(risk_card.get("evidence") or [])[:4],
+            dimension_id="governance_capital",
+            name="治理与资本配置",
+            method="客观规则60% + AI证据40%",
+            rule_score=card_score(governance_card),
+            ai_item=ai_dimensions.get("governance_capital"),
+            rule_weight=0.6,
+            metrics=governance_card.get("metrics") or {},
+            evidence=(governance_card.get("evidence") or [])[:4],
         ),
     ]
     for item in dimensions:
@@ -5932,6 +6884,15 @@ def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False)
                 or item.get("ai_reason")
                 or ""
             )
+        if item.get("id") == "valuation_safety":
+            item["analysis_rows"] = valuation_analysis_rows(valuation_card, valuation_ai_review)
+            item["scenario_rows"] = valuation_scenario_rows(valuation_ai_review)
+            item["ai_summary"] = valuation_ai_review.get("summary") or ""
+        if item.get("id") == "governance_capital":
+            item["analysis_rows"] = governance_analysis_rows(governance_card, governance_ai_review)
+            item["ai_summary"] = governance_ai_review.get("summary") or item.get("ai_reason") or ""
+            item["red_flags"] = governance_ai_review.get("red_flags") or []
+            item["tracking"] = governance_ai_review.get("tracking") or []
     total_weight = sum(item["weight"] for item in dimensions if item.get("score") is not None)
     total = (
         sum(float(item["score"]) * item["weight"] for item in dimensions if item.get("score") is not None) / total_weight
@@ -5944,8 +6905,8 @@ def build_v2_score(code: str, *, generate_ai: bool = False, force: bool = False)
     if ai_score.get("risk_alerts"):
         risk_alerts.extend(ai_score.get("risk_alerts") or [])
     for item in dimensions:
-        if item["id"] == "investment_stability":
-            risk_alerts.extend(item.get("ai_risks") or [])
+        if item["id"] == "governance_capital":
+            risk_alerts.extend(item.get("red_flags") or [])
 
     return {
         "code": normalized,

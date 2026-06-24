@@ -16,8 +16,11 @@ from app.data_sources import (
     build_v2_score,
     build_valuation,
     normalize_code,
+    schedule_v2_job,
     schedule_refresh,
     start_background_updater,
+    start_v2_job_worker,
+    v2_job_status,
 )
 
 
@@ -31,6 +34,7 @@ app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 @app.on_event("startup")
 def startup() -> None:
     start_background_updater()
+    start_v2_job_worker()
 
 
 @app.get("/")
@@ -79,7 +83,7 @@ def research(code: str) -> dict:
 def v2_score(code: str) -> dict:
     try:
         normalize_code(code)
-        return build_v2_score(code, generate_ai=False)
+        return build_v2_score(code, generate_ai=False, schedule_updates=False)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -95,6 +99,28 @@ def v2_score_ai(code: str, force: bool = False) -> dict:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"V2 AI评分生成失败：{exc}") from exc
+
+
+@app.post("/api/v2-job/{code}")
+def start_v2_job(code: str, force: bool = False) -> dict:
+    try:
+        normalized = normalize_code(code)
+        return schedule_v2_job(normalized, force=force)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"完整评分任务启动失败：{exc}") from exc
+
+
+@app.get("/api/v2-job/{code}")
+def get_v2_job(code: str) -> dict:
+    try:
+        normalized = normalize_code(code)
+        return v2_job_status(normalized)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"完整评分任务状态读取失败：{exc}") from exc
 
 
 @app.post("/api/ai-explain/{code}")

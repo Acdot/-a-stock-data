@@ -3,88 +3,124 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>公司估值 V2</title>
-    <link rel="stylesheet" href="/static/modern.css?v=20260624-growth-product" />
+    <meta name="color-scheme" content="light" />
+    <title>公司估值研究台</title>
+    <link rel="stylesheet" href="/static/modern.css?v=20260624-terminal-redesign-2" />
   </head>
   <body>
-    <main class="page">
-      <header class="topbar">
-        <div>
-          <span class="eyebrow">Valuation V2</span>
-          <h1>公司估值 V2</h1>
+    <header class="app-header">
+      <div class="header-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">V</div>
+          <div>
+            <span>Equity Intelligence</span>
+            <h1>公司估值研究台</h1>
+          </div>
         </div>
-        <nav class="nav">
-          <a href="/">数据页</a>
-          <a href="/calibration">校准页</a>
+        <nav class="nav" aria-label="页面导航">
+          <a class="active" href="/modern">估值面板</a>
+          <a href="/">数据明细</a>
+          <a href="/calibration">样本校准</a>
         </nav>
-      </header>
+      </div>
+    </header>
 
-      <section class="query-band">
+    <main class="page">
+      <section class="query-band" aria-label="企业查询">
+        <div class="query-copy">
+          <span class="section-kicker">Company Research</span>
+          <strong>股票与公司研究</strong>
+        </div>
         <form id="search-form" class="search">
-          <input id="stock-code" name="code" inputmode="numeric" maxlength="6" value="600519" aria-label="股票代码" />
-          <button type="submit">查询</button>
+          <label for="stock-code">股票代码</label>
+          <div class="search-control">
+            <input id="stock-code" name="code" inputmode="numeric" maxlength="6" value="600519" aria-label="股票代码" />
+            <button type="submit">查询</button>
+          </div>
         </form>
         <div class="actions">
-          <button id="ai-button" type="button">生成 V2 AI 评分</button>
+          <button id="ai-button" class="primary-action" type="button">生成完整 AI 评分</button>
         </div>
-        <p id="status" class="status">输入股票代码查看 V2 评分</p>
+        <p id="status" class="status">输入股票代码查看评分</p>
+        <div id="job-progress" class="job-progress" hidden>
+          <div class="job-progress-head">
+            <div>
+              <strong id="job-stage">准备完整评分</strong>
+              <p id="job-detail"></p>
+            </div>
+            <span id="job-percent">0%</span>
+          </div>
+          <div class="job-progress-track" aria-hidden="true">
+            <span id="job-progress-bar"></span>
+          </div>
+        </div>
       </section>
 
       <section id="result" class="workspace" hidden>
-        <section class="hero">
+        <section class="company-overview">
           <div class="identity">
-            <span id="stock-code-label"></span>
+            <div class="identity-meta">
+              <span id="stock-code-label"></span>
+              <span id="company-type-chip"></span>
+            </div>
             <h2 id="stock-name"></h2>
             <p id="company-meta"></p>
+            <p id="data-freshness" class="data-freshness"></p>
           </div>
           <div class="score-summary">
-            <span>V2 总评分</span>
-            <strong id="total-score"></strong>
+            <span>综合评分</span>
+            <div class="score-value">
+              <strong id="total-score"></strong>
+              <small>/ 10</small>
+            </div>
             <p id="conclusion"></p>
           </div>
-          <div class="quote-summary">
+          <dl class="quote-summary">
             <div>
-              <span>现价</span>
-              <strong id="stock-price"></strong>
+              <dt>现价</dt>
+              <dd id="stock-price"></dd>
             </div>
             <div>
-              <span>涨跌</span>
-              <strong id="stock-change"></strong>
+              <dt>当日涨跌</dt>
+              <dd id="stock-change"></dd>
             </div>
             <div>
-              <span>评分版本</span>
-              <strong id="rubric-version"></strong>
+              <dt>评分版本</dt>
+              <dd id="rubric-version"></dd>
             </div>
-          </div>
+          </dl>
         </section>
 
-        <section class="insight-layout">
-          <div class="radar-panel">
+        <section class="overview-grid">
+          <article class="radar-panel">
             <div class="section-head">
               <div>
-                <h3>五维评分轮廓</h3>
-                <p>财务、护城河、增长、估值、稳健性</p>
+                <span class="section-kicker">Quality Profile</span>
+                <h3>五维能力轮廓</h3>
+                <p>财务 · 护城河 · 增长 · 估值 · 治理</p>
               </div>
             </div>
-            <canvas id="radar-canvas" width="560" height="420" aria-label="V2 五维评分图"></canvas>
-          </div>
+            <canvas id="radar-canvas" width="620" height="430" aria-label="V2 五维评分图"></canvas>
+          </article>
 
-          <div class="summary-panel">
+          <article class="summary-panel">
             <div class="section-head">
               <div>
-                <h3>评分口径</h3>
-                <p id="ai-meta">默认展示规则底座，生成后合成 AI 证据分</p>
+                <span class="section-kicker">Scoring Framework</span>
+                <h3>评分结构</h3>
+                <p id="ai-meta">当前展示规则评分，生成后加入 AI 证据判断</p>
               </div>
             </div>
             <div id="score-policy" class="policy-list"></div>
-          </div>
+          </article>
         </section>
 
         <section class="dimension-section">
-          <div class="section-head">
+          <div class="section-head dimension-title">
             <div>
-              <h3>五个评分维度</h3>
-              <p>每个维度显示规则分、AI 分和最终分</p>
+              <span class="section-kicker">Deep Analysis</span>
+              <h3>核心评分分析</h3>
+              <p>规则数据 · 原文证据 · AI 解释</p>
             </div>
           </div>
           <div id="dimension-list" class="dimension-list"></div>
@@ -93,8 +129,9 @@
         <section class="risk-panel">
           <div class="section-head">
             <div>
-              <h3>风险提示</h3>
-              <p>规则红线、事件线索、AI 风险判断统一放在最后</p>
+              <span class="section-kicker risk-kicker">Risk Review</span>
+              <h3>重点风险与复核事项</h3>
+              <p>风险不参与加权总分，避免被其他优势机械抵消</p>
             </div>
           </div>
           <div id="risk-content" class="risk-content"></div>
@@ -102,6 +139,11 @@
       </section>
     </main>
 
-    <script src="/static/modern.js?v=20260624-growth-product"></script>
+    <footer class="app-footer">
+      <span>Valuation Research System</span>
+      <p>评分用于研究辅助，不构成投资建议。</p>
+    </footer>
+
+    <script src="/static/modern.js?v=20260624-terminal-redesign-4"></script>
   </body>
 </html>
