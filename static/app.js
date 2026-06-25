@@ -10,6 +10,15 @@ let documentState = null;
 let aiEvidenceState = null;
 let aiSubjectiveState = null;
 
+function normalizeStockCode(value) {
+  const text = String(value || "").trim().toUpperCase().replaceAll(" ", "");
+  if (/^\d{6}$/.test(text)) return text;
+  const match = text.match(/^(?:HK)?(\d{1,5})(?:\.HK)?$/);
+  if (!match) return null;
+  const digits = match[1].padStart(5, "0");
+  return digits === "00000" ? null : `HK${digits}`;
+}
+
 const el = {
   dateLine: document.querySelector("#date-line"),
   stockCode: document.querySelector("#stock-code-label"),
@@ -895,7 +904,7 @@ function render(data) {
   const change = Number(quote.change_percent || 0);
   const readiness = data.readiness || {};
   const previousCode = currentCode;
-  currentCode = quote.code;
+  currentCode = data.code || quote.canonical_code || quote.code;
   aiExplanationState = null;
   if (previousCode !== currentCode) aiEvidenceState = null;
   if (previousCode !== currentCode) aiSubjectiveState = null;
@@ -904,12 +913,13 @@ function render(data) {
   el.stockName.textContent = quote.name;
   el.companyMeta.textContent = [
     company.industry,
+    company.market || quote.market,
     companyType.name ? `类型 ${companyType.name}` : "",
     company.list_date ? `上市 ${company.list_date}` : "",
   ]
     .filter(Boolean)
     .join(" · ");
-  el.stockPrice.textContent = n(quote.price);
+  el.stockPrice.textContent = `${quote.currency === "HKD" ? "HK$ " : ""}${n(quote.price)}`;
   el.stockChange.textContent = `${n(quote.change_amount)} / ${pct(quote.change_percent)}`;
   el.stockChange.className = change >= 0 ? "up" : "down";
   el.totalScore.textContent = data.total_score ? `${data.total_score}/10` : readiness.core_ready === false ? "建档中" : "-";
@@ -1083,8 +1093,14 @@ async function loadResearch(code, pollCount = 0) {
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  const code = normalizeStockCode(codeInput.value);
+  if (!code) {
+    showStatus("请输入 6 位 A 股代码，或港股代码（如 00700）");
+    return;
+  }
+  codeInput.value = code;
   try {
-    await loadResearch(codeInput.value.trim());
+    await loadResearch(code);
   } catch (error) {
     showStatus(error.message);
   }

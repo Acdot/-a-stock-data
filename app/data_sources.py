@@ -7,6 +7,7 @@ from queue import Empty, Queue
 from typing import Any, Callable
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import html
 import json
 import math
 import os
@@ -118,7 +119,7 @@ CACHE_ITEM_VERSIONS = {
     "ai_evidence_review": 5,
     "ai_subjective_score": 4,
     "ai_v2_score": 1,
-    "announcements": 4,
+    "announcements": 5,
     "news": 1,
     "margin": 1,
     "block_trades": 1,
@@ -130,23 +131,58 @@ def cache_version_for(name: str) -> int:
 
 
 def market_prefix(code: str) -> str:
-    code = code.strip()
-    if code.startswith(("6", "9")):
+    normalized = normalize_code(code)
+    if normalized.startswith("HK"):
+        return "hk"
+    if normalized.startswith(("6", "9")):
         return "sh"
-    if code.startswith(("8", "4")):
+    if normalized.startswith(("8", "4")):
         return "bj"
     return "sz"
 
 
 def market_id(code: str) -> int:
-    return 1 if code.startswith(("6", "9")) else 0
+    normalized = normalize_code(code)
+    if normalized.startswith("HK"):
+        return 116
+    return 1 if normalized.startswith(("6", "9")) else 0
 
 
 def normalize_code(code: str) -> str:
-    digits = re.sub(r"\D", "", code)
-    if len(digits) != 6:
-        raise ValueError("股票代码需要是 6 位数字")
-    return digits
+    text = str(code or "").strip().upper().replace(" ", "")
+    if re.fullmatch(r"\d{6}", text):
+        return text
+
+    hk_match = re.fullmatch(r"(?:HK)?(\d{1,5})(?:\.HK)?", text)
+    if hk_match:
+        digits = hk_match.group(1).zfill(5)
+        if digits == "00000":
+            raise ValueError("港股代码不能为 00000")
+        return f"HK{digits}"
+
+    raise ValueError("请输入 6 位 A 股代码，或港股代码（如 00700、HK00700、00700.HK）")
+
+
+def is_hk_code(code: str) -> bool:
+    return normalize_code(code).startswith("HK")
+
+
+def security_digits(code: str) -> str:
+    normalized = normalize_code(code)
+    return normalized[2:] if normalized.startswith("HK") else normalized
+
+
+def display_code(code: str) -> str:
+    normalized = normalize_code(code)
+    return f"{normalized[2:]}.HK" if normalized.startswith("HK") else normalized
+
+
+def eastmoney_secucode(code: str) -> str:
+    normalized = normalize_code(code)
+    if normalized.startswith("HK"):
+        return f"{normalized[2:]}.HK"
+    suffix = "SH" if normalized.startswith(("6", "9")) else "BJ" if normalized.startswith(("8", "4")) else "SZ"
+    return f"{normalized}.{suffix}"
 
 
 def to_float(value: Any) -> float | None:
@@ -329,6 +365,7 @@ def cache_result(code: str, name: str) -> dict[str, Any]:
 
 def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
     normalized = normalize_code(code)
+    announcement_limit = 80 if is_hk_code(normalized) else 20
     return [
         ("quote", lambda: tencent_quote(normalized)),
         ("pe_history", lambda: eastmoney_pe_history(normalized, 3000)),
@@ -341,7 +378,7 @@ def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
         ("dividends", lambda: dividend_history(normalized, 8)),
         ("holders", lambda: holder_num_change(normalized, 8)),
         ("lockup", lambda: lockup_expiry(normalized, 120)),
-        ("announcements", lambda: cninfo_announcements(normalized, 20)),
+        ("announcements", lambda: cninfo_announcements(normalized, announcement_limit)),
         ("news", lambda: eastmoney_stock_news(normalized, 12)),
         ("margin", lambda: margin_trading(normalized, 20)),
         ("block_trades", lambda: block_trades(normalized, 20)),
@@ -370,7 +407,8 @@ def refresh_code_data(code: str) -> list[dict[str, Any]]:
         if result["name"] == "company" and not result["ok"] and quote_result:
             quote_data = quote_result.get("data") or {}
             fallback = {
-                "code": normalized,
+                "code": display_code(normalized),
+                "canonical_code": normalized,
                 "name": quote_data.get("name", ""),
                 "industry": "",
                 "list_date": "",
@@ -437,7 +475,13 @@ def watched_codes() -> list[str]:
         values = json.loads(WATCHLIST_FILE.read_text(encoding="utf-8"))
     except Exception:
         return []
-    return [normalize_code(value) for value in values if re.fullmatch(r"\d{6}", str(value))]
+    codes: list[str] = []
+    for value in values:
+        try:
+            codes.append(normalize_code(str(value)))
+        except ValueError:
+            continue
+    return codes
 
 
 def schedule_refresh(code: str) -> bool:
@@ -743,7 +787,8 @@ def start_background_updater() -> None:
 
 def tencent_quote(code: str) -> dict[str, Any]:
     normalized = normalize_code(code)
-    symbol = f"{market_prefix(normalized)}{normalized}"
+    digits = security_digits(normalized)
+    symbol = f"{market_prefix(normalized)}{digits}"
     data = ""
     errors: list[str] = []
     for url in (
@@ -765,8 +810,12 @@ def tencent_quote(code: str) -> dict[str, Any]:
     if len(values) < 53:
         raise RuntimeError("腾讯行情字段不完整")
 
+    hk_market = is_hk_code(normalized)
     return {
-        "code": normalized,
+        "code": display_code(normalized),
+        "canonical_code": normalized,
+        "market": "HK" if hk_market else market_prefix(normalized).upper(),
+        "currency": values[75] if hk_market and len(values) > 75 and values[75] else ("HKD" if hk_market else "CNY"),
         "name": values[1],
         "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "price": to_float(values[3]),
@@ -782,28 +831,33 @@ def tencent_quote(code: str) -> dict[str, Any]:
         "amplitude_percent": to_float(values[43]),
         "market_cap_yi": to_float(values[44]),
         "float_market_cap_yi": to_float(values[45]),
-        "pb": to_float(values[46]),
-        "limit_up": to_float(values[47]),
-        "limit_down": to_float(values[48]),
-        "volume_ratio": to_float(values[49]),
-        "pe_static": to_float(values[52]),
+        "pb": to_float(values[43] if hk_market else values[46]),
+        "limit_up": None if hk_market else to_float(values[47]),
+        "limit_down": None if hk_market else to_float(values[48]),
+        "volume_ratio": None if hk_market else to_float(values[49]),
+        "pe_static": to_float(values[57] if hk_market and len(values) > 57 else values[52]),
     }
 
 
 def eastmoney_realtime_quote(code: str) -> dict[str, Any]:
     normalized = normalize_code(code)
+    digits = security_digits(normalized)
+    hk_market = is_hk_code(normalized)
     payload = eastmoney_json(
         "https://push2.eastmoney.com/api/qt/stock/get",
         {
             "fltt": "2",
             "invt": "2",
             "fields": "f57,f58,f43,f44,f45,f46,f48,f116,f117,f162,f167,f168,f169,f170",
-            "secid": f"{market_id(normalized)}.{normalized}",
+            "secid": f"{market_id(normalized)}.{digits}",
         },
     )
     data = payload.get("data", {}) or {}
     return {
-        "code": normalized,
+        "code": display_code(normalized),
+        "canonical_code": normalized,
+        "market": "HK" if hk_market else market_prefix(normalized).upper(),
+        "currency": "HKD" if hk_market else "CNY",
         "name": data.get("f58", ""),
         "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "price": to_float(data.get("f43")),
@@ -837,6 +891,8 @@ def fuyao_base_url() -> str:
 
 def fuyao_thscode(code: str) -> str:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        raise ValueError("Fuyao 财务接口当前仅用于 A 股")
     if normalized.startswith(("6", "9")):
         return f"{normalized}.SH"
     if normalized.startswith(("8", "4")):
@@ -936,6 +992,53 @@ FUYAO_FIELD_MAPS = {
 }
 
 
+HK_FINANCIAL_REPORT_NAMES = {
+    "income_statement": "RPT_HKF10_FN_INCOME_PC",
+    "balance_sheet": "RPT_HKF10_FN_BALANCE_PC",
+    "cash_flow": "RPT_HKF10_FN_CASHFLOW_PC",
+}
+
+
+HK_FINANCIAL_ITEM_MAPS = {
+    "income_statement": {
+        "营业收入": ["营业额", "营运收入", "收入"],
+        "销售费用": ["销售及分销费用"],
+        "管理费用": ["行政开支"],
+        "财务费用": ["融资成本"],
+        "营业利润": ["经营溢利"],
+        "利润总额": ["除税前溢利"],
+        "所得税费用": ["税项"],
+        "净利润": ["除税后溢利", "持续经营业务税后利润"],
+        "归属于母公司所有者的净利润": ["股东应占溢利", "本公司拥有人应占溢利"],
+        "基本每股收益": ["每股基本盈利"],
+        "_gross_profit": ["毛利"],
+    },
+    "balance_sheet": {
+        "资产总计": ["总资产"],
+        "流动资产合计": ["流动资产合计"],
+        "非流动资产合计": ["非流动资产合计"],
+        "_cash_equivalents": ["现金及等价物"],
+        "_short_deposits": ["短期存款"],
+        "应收账款": ["应收帐款", "应收账款"],
+        "存货": ["存货"],
+        "负债合计": ["总负债"],
+        "流动负债合计": ["流动负债合计"],
+        "非流动负债合计": ["非流动负债合计"],
+        "所有者权益合计": ["总权益", "净资产"],
+        "归属于母公司所有者权益合计": ["股东权益"],
+    },
+    "cash_flow": {
+        "经营活动产生的现金流量净额": ["经营业务现金净额"],
+        "投资活动产生的现金流量净额": ["投资业务现金净额"],
+        "筹资活动产生的现金流量净额": ["融资业务现金净额"],
+        "现金及现金等价物净增加额": ["现金净额"],
+        "_fixed_asset_capex": ["购建固定资产"],
+        "_intangible_capex": ["购建无形资产及其他资产"],
+        "分配股利、利润或偿付利息支付的现金": ["已付股息(融资)"],
+    },
+}
+
+
 def first_value_from_aliases(row: dict[str, Any], aliases: list[str]) -> Any:
     normalized = {str(key).lower(): value for key, value in row.items()}
     for key in aliases:
@@ -1022,7 +1125,121 @@ def add_statement_yoy(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def eastmoney_hk_financial_report(
+    code: str,
+    statement_type: str,
+    periods: int = FINANCIAL_REPORT_PERIODS,
+) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    if not is_hk_code(normalized):
+        raise ValueError("该接口仅用于港股财务报表")
+
+    report_name = HK_FINANCIAL_REPORT_NAMES[statement_type]
+    page_number = 1
+    total_pages = 1
+    source_rows: list[dict[str, Any]] = []
+    while page_number <= total_pages and page_number <= 8:
+        payload: dict[str, Any] | None = None
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                payload = eastmoney_json(
+                    "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+                    {
+                        "reportName": report_name,
+                        "columns": "ALL",
+                        "filter": f'(SECUCODE="{eastmoney_secucode(normalized)}")(DATE_TYPE_CODE="001")',
+                        "pageNumber": str(page_number),
+                        "pageSize": "500",
+                        "sortColumns": "REPORT_DATE",
+                        "sortTypes": "-1",
+                        "source": "HSF10",
+                        "client": "PC",
+                    },
+                    timeout=30,
+                )
+                break
+            except Exception as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+        if payload is None:
+            raise RuntimeError(f"港股{CACHE_LABELS.get(statement_type, statement_type)}请求失败：{last_error}")
+
+        result = payload.get("result") or {}
+        rows = result.get("data") or []
+        if not isinstance(rows, list):
+            break
+        source_rows.extend(row for row in rows if isinstance(row, dict))
+        total_pages = max(int(result.get("pages") or 1), 1)
+        page_number += 1
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for row in source_rows:
+        report_date = str(row.get("REPORT_DATE") or row.get("STD_REPORT_DATE") or "")[:10]
+        if not report_date:
+            continue
+        item_name = str(row.get("ITEM_NAME") or row.get("STD_ITEM_NAME") or "").strip()
+        amount = to_float(row.get("AMOUNT"))
+        if not item_name or amount is None:
+            continue
+        bucket = grouped.setdefault(
+            report_date,
+            {
+                "_items": {},
+                "_currency": row.get("CURRENCY_CODE") or row.get("CURRENCY") or "",
+            },
+        )
+        bucket["_items"][item_name] = amount
+
+    parsed: list[dict[str, Any]] = []
+    field_map = HK_FINANCIAL_ITEM_MAPS[statement_type]
+    for report_date in sorted(grouped.keys(), reverse=True)[:periods]:
+        bucket = grouped[report_date]
+        items = bucket["_items"]
+        record: dict[str, Any] = {
+            "report_date": report_date,
+            "_source": "eastmoney_hk",
+            "_currency": bucket.get("_currency") or "",
+        }
+        for target, aliases in field_map.items():
+            for alias in aliases:
+                if alias in items:
+                    record[target] = items[alias]
+                    break
+
+        if statement_type == "income_statement":
+            revenue = to_float(record.get("营业收入"))
+            gross_profit = to_float(record.pop("_gross_profit", None))
+            if revenue is not None and gross_profit is not None:
+                record["营业成本"] = revenue - gross_profit
+        elif statement_type == "balance_sheet":
+            cash_parts = [
+                to_float(record.pop("_cash_equivalents", None)),
+                to_float(record.pop("_short_deposits", None)),
+            ]
+            available_cash = [value for value in cash_parts if value is not None]
+            if available_cash:
+                record["货币资金"] = sum(available_cash)
+        elif statement_type == "cash_flow":
+            capex_parts = [
+                to_float(record.pop("_fixed_asset_capex", None)),
+                to_float(record.pop("_intangible_capex", None)),
+            ]
+            available_capex = [value for value in capex_parts if value is not None]
+            if available_capex:
+                record["购建固定资产、无形资产和其他长期资产支付的现金"] = sum(available_capex)
+        parsed.append(record)
+
+    if not parsed:
+        raise RuntimeError("港股财务报表接口未返回年度数据")
+    return add_statement_yoy(parsed)
+
+
 def financial_report_with_fallback(code: str, statement_type: str, sina_type: str) -> list[dict[str, Any]]:
+    if is_hk_code(code):
+        return eastmoney_hk_financial_report(code, statement_type, FINANCIAL_REPORT_PERIODS)
+
     fuyao_error = ""
     try:
         rows = fuyao_financial_report(code, statement_type, FINANCIAL_REPORT_PERIODS)
@@ -1095,15 +1312,76 @@ def eastmoney_datacenter(
     return result.get("data", []) or []
 
 
+def eastmoney_hk_company_info(code: str) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    payload: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    for attempt in range(3):
+        try:
+            payload = eastmoney_json(
+                "https://datacenter.eastmoney.com/securities/api/data/v1/get",
+                {
+                    "reportName": "RPT_HKF10_INFO_ORGPROFILE",
+                    "columns": "ALL",
+                    "filter": f'(SECUCODE="{eastmoney_secucode(normalized)}")',
+                    "pageNumber": "1",
+                    "pageSize": "1",
+                    "source": "HSF10",
+                    "client": "PC",
+                },
+                timeout=20,
+            )
+            break
+        except Exception as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    if payload is None:
+        raise RuntimeError(f"港股公司资料请求失败：{last_error}")
+    rows = (payload.get("result") or {}).get("data") or []
+    row = rows[0] if rows else {}
+    if not row:
+        quote = tencent_quote(normalized)
+        return {
+            "code": display_code(normalized),
+            "canonical_code": normalized,
+            "name": quote.get("name", ""),
+            "industry": "",
+            "list_date": "",
+            "market": "香港交易所",
+            "currency": quote.get("currency") or "HKD",
+        }
+    return {
+        "code": display_code(normalized),
+        "canonical_code": normalized,
+        "name": row.get("SECURITY_NAME_ABBR", ""),
+        "full_name": row.get("ORG_NAME", ""),
+        "industry": row.get("BELONG_INDUSTRY") or row.get("INDUSTRY_TYPE") or "",
+        "industry_detail": row.get("INDUSTRY_TYPE", ""),
+        "main_business": row.get("MAIN_BUSINESS", ""),
+        "company_profile": row.get("ORG_PROFILE", ""),
+        "chairman": row.get("CHAIRMAN", ""),
+        "employees": row.get("EMP_NUM"),
+        "total_shares": row.get("HK_SHARES"),
+        "float_shares": row.get("HK_SHARES"),
+        "list_date": str(row.get("LISTING_DATE", ""))[:10],
+        "market": row.get("BELONG_MARKET") or "香港交易所",
+        "currency": row.get("CURRENCY") or "港元",
+    }
+
+
 def eastmoney_stock_info(code: str) -> dict[str, Any]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return eastmoney_hk_company_info(normalized)
+    digits = security_digits(normalized)
     payload = eastmoney_json(
         "https://push2.eastmoney.com/api/qt/stock/get",
         {
             "fltt": "2",
             "invt": "2",
             "fields": "f57,f58,f84,f85,f127,f116,f117,f189,f43",
-            "secid": f"{market_id(normalized)}.{normalized}",
+            "secid": f"{market_id(normalized)}.{digits}",
         },
     )
     data = payload.get("data", {}) or {}
@@ -1122,6 +1400,8 @@ def eastmoney_stock_info(code: str) -> dict[str, Any]:
 
 def eastmoney_pe_history(code: str, page_size: int = 3000) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return []
     payload = eastmoney_json(
         "https://datacenter.eastmoney.com/securities/api/data/v1/get",
         {
@@ -1156,6 +1436,7 @@ def eastmoney_pe_history(code: str, page_size: int = 3000) -> list[dict[str, Any
 
 def eastmoney_reports(code: str, page_size: int = 20) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    digits = security_digits(normalized)
     payload = eastmoney_json(
         "https://reportapi.eastmoney.com/report/list",
         {
@@ -1170,7 +1451,7 @@ def eastmoney_reports(code: str, page_size: int = 20) -> list[dict[str, Any]]:
             "fields": "",
             "qType": "0",
             "orgCode": "",
-            "code": normalized,
+            "code": digits,
             "rcode": "",
             "p": "1",
             "pageNum": "1",
@@ -1198,12 +1479,25 @@ def eastmoney_reports(code: str, page_size: int = 20) -> list[dict[str, Any]]:
 
 def eastmoney_concept_blocks(code: str) -> dict[str, Any]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        company = eastmoney_hk_company_info(normalized)
+        tags = [
+            str(value).strip()
+            for value in [company.get("industry"), company.get("industry_detail")]
+            if str(value or "").strip()
+        ]
+        return {
+            "total": len(tags),
+            "boards": [{"name": tag, "code": "", "change_percent": None, "lead_stock": ""} for tag in tags],
+            "tags": tags,
+        }
+    digits = security_digits(normalized)
     payload = eastmoney_json(
         "https://push2.eastmoney.com/api/qt/slist/get",
         {
             "fltt": "2",
             "invt": "2",
-            "secid": f"{market_id(normalized)}.{normalized}",
+            "secid": f"{market_id(normalized)}.{digits}",
             "spt": "3",
             "pi": "0",
             "pz": "200",
@@ -1228,6 +1522,8 @@ def eastmoney_concept_blocks(code: str) -> dict[str, Any]:
 
 def dividend_history(code: str, page_size: int = 10) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return []
     rows = eastmoney_datacenter(
         "RPT_SHAREBONUS_DET",
         filter_str=f'(SECURITY_CODE="{normalized}")',
@@ -1249,6 +1545,8 @@ def dividend_history(code: str, page_size: int = 10) -> list[dict[str, Any]]:
 
 def holder_num_change(code: str, page_size: int = 8) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return []
     rows = eastmoney_datacenter(
         "RPT_HOLDERNUMLATEST",
         filter_str=f'(SECURITY_CODE="{normalized}")',
@@ -1270,6 +1568,8 @@ def holder_num_change(code: str, page_size: int = 8) -> list[dict[str, Any]]:
 
 def lockup_expiry(code: str, forward_days: int = 120) -> dict[str, Any]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return {"history": [], "upcoming": [], "unavailable": True}
     today = date.today()
     end_date = today + timedelta(days=forward_days)
     history_rows = eastmoney_datacenter(
@@ -1304,6 +1604,8 @@ def lockup_expiry(code: str, forward_days: int = 120) -> dict[str, Any]:
 
 def margin_trading(code: str, page_size: int = 30) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return []
     rows = eastmoney_datacenter(
         "RPTA_WEB_RZRQ_GGMX",
         filter_str=f'(SCODE="{normalized}")',
@@ -1328,6 +1630,8 @@ def margin_trading(code: str, page_size: int = 30) -> list[dict[str, Any]]:
 
 def block_trades(code: str, page_size: int = 20) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return []
     rows = eastmoney_datacenter(
         "RPT_DATA_BLOCKTRADE",
         filter_str=f'(SECURITY_CODE="{normalized}")',
@@ -1357,10 +1661,11 @@ def block_trades(code: str, page_size: int = 20) -> list[dict[str, Any]]:
 
 def eastmoney_stock_news(code: str, page_size: int = 20) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    keyword = security_digits(normalized)
     inner_params = json.dumps(
         {
             "uid": "",
-            "keyword": normalized,
+            "keyword": keyword,
             "type": ["cmsArticleWebOld"],
             "client": "web",
             "clientType": "web",
@@ -1411,6 +1716,128 @@ def eastmoney_stock_news(code: str, page_size: int = 20) -> list[dict[str, Any]]
     return parsed
 
 
+def hkex_stock_id(code: str) -> str:
+    normalized = normalize_code(code)
+    digits = security_digits(normalized)
+    text = urlopen_text(
+        "https://www1.hkexnews.hk/search/prefix.do?"
+        + urllib.parse.urlencode(
+            {
+                "callback": "hkexCallback",
+                "lang": "EN",
+                "type": "A",
+                "name": digits,
+                "market": "SEHK",
+            }
+        ),
+        headers={"Referer": "https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh"},
+        retries=3,
+        timeout=20,
+    )
+    match = re.search(r"\((\{.*\})\)\s*;?\s*$", text, re.S)
+    if not match:
+        raise RuntimeError("港交所股票代码查询返回格式异常")
+    payload = json.loads(match.group(1))
+    for item in payload.get("stockInfo") or []:
+        if str(item.get("code") or "").zfill(5) == digits:
+            return str(item.get("stockId") or "")
+    raise RuntimeError(f"港交所未找到股票代码 {digits}")
+
+
+def hkex_disclosures(
+    code: str,
+    *,
+    page_size: int = 100,
+    financial_reports_only: bool = False,
+    years: int = 8,
+) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    stock_id = hkex_stock_id(normalized)
+    today = date.today()
+    from_date = today - timedelta(days=366 * years)
+    payload = urlopen_json(
+        "https://www1.hkexnews.hk/search/titleSearchServlet.do?"
+        + urllib.parse.urlencode(
+            {
+                "sortDir": "0",
+                "sortByOptions": "DateTime",
+                "category": "0",
+                "market": "SEHK",
+                "stockId": stock_id,
+                "documentType": "-1",
+                "fromDate": from_date.strftime("%Y%m%d"),
+                "toDate": today.strftime("%Y%m%d"),
+                "title": "",
+                "searchType": "1",
+                "t1code": "40000" if financial_reports_only else "-2",
+                "t2Gcode": "-2",
+                "t2code": "-2",
+                "rowRange": str(max(20, min(page_size, 100))),
+                "lang": "zh",
+            }
+        ),
+        headers={"Referer": "https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh"},
+        retries=3,
+        timeout=30,
+    )
+    raw_rows = payload.get("result") or "[]"
+    rows = json.loads(raw_rows) if isinstance(raw_rows, str) else raw_rows
+    if not isinstance(rows, list):
+        return []
+
+    parsed: list[dict[str, Any]] = []
+    for item in rows:
+        file_link = str(item.get("FILE_LINK") or "")
+        title = html.unescape(re.sub(r"<[^>]+>", "", str(item.get("TITLE") or ""))).strip()
+        category = html.unescape(re.sub(r"<[^>]+>", "", str(item.get("LONG_TEXT") or ""))).strip()
+        date_text = str(item.get("DATE_TIME") or "")
+        try:
+            published = datetime.strptime(date_text, "%d/%m/%Y %H:%M").strftime("%Y-%m-%d")
+        except ValueError:
+            published = date_text[:10]
+        parsed.append(
+            {
+                "title": title,
+                "type": category,
+                "date": published,
+                "announcement_id": str(item.get("NEWS_ID") or file_link),
+                "adjunct_url": file_link,
+                "pdf_url": f"https://www1.hkexnews.hk{file_link}" if file_link else "",
+                "adjunct_size": item.get("FILE_INFO"),
+                "url": f"https://www1.hkexnews.hk{file_link}" if file_link else "",
+                "source": "香港交易所披露易",
+            }
+        )
+    return parsed[:page_size]
+
+
+def hkex_annual_reports(code: str, page_size: int = 5) -> list[dict[str, Any]]:
+    rows = hkex_disclosures(code, page_size=100, financial_reports_only=True, years=12)
+    reports: list[dict[str, Any]] = []
+    for item in rows:
+        text = f"{item.get('title', '')} {item.get('type', '')}".lower()
+        is_annual = any(term in text for term in ["年報", "年报", "annual report"])
+        is_interim = any(term in text for term in ["中期", "半年度", "interim"])
+        if is_annual and not is_interim:
+            reports.append(item)
+    return reports[:page_size]
+
+
+def hkex_periodic_reports(code: str, page_size: int = 20) -> list[dict[str, Any]]:
+    rows = hkex_disclosures(code, page_size=100, financial_reports_only=True, years=8)
+    reports: list[dict[str, Any]] = []
+    for item in rows:
+        text = f"{item.get('title', '')} {item.get('type', '')}".lower()
+        if any(term in text for term in ["年報", "年报", "annual report", "中期", "半年度", "interim"]):
+            reports.append(item)
+    return reports[:page_size]
+
+
+def hkex_announcements(code: str, page_size: int = 20) -> list[dict[str, Any]]:
+    rows = hkex_disclosures(code, page_size=100, financial_reports_only=False, years=3)
+    return rows[:page_size]
+
+
 def cninfo_ts_to_date(value: Any) -> str:
     if isinstance(value, (int, float)):
         return datetime.fromtimestamp(value / 1000).strftime("%Y-%m-%d")
@@ -1420,6 +1847,8 @@ def cninfo_ts_to_date(value: Any) -> str:
 def cninfo_orgid(code: str) -> str:
     global CNINFO_ORGID_MAP
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        raise ValueError("港股公告使用香港交易所披露易")
     if not CNINFO_ORGID_MAP:
         try:
             payload = urlopen_json("http://www.cninfo.com.cn/new/data/szse_stock.json", retries=2, timeout=15)
@@ -1440,6 +1869,8 @@ def cninfo_orgid(code: str) -> str:
 
 def cninfo_announcements(code: str, page_size: int = 8) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return hkex_announcements(normalized, page_size)
     payload = urllib.parse.urlencode(
         {
             "stock": f"{normalized},{cninfo_orgid(normalized)}",
@@ -1485,6 +1916,8 @@ def cninfo_announcements(code: str, page_size: int = 8) -> list[dict[str, Any]]:
 
 def cninfo_annual_reports(code: str, page_size: int = 3) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return hkex_annual_reports(normalized, page_size)
     is_sh = normalized.startswith(("6", "9"))
     payload = urllib.parse.urlencode(
         {
@@ -1537,6 +1970,8 @@ def cninfo_annual_reports(code: str, page_size: int = 3) -> list[dict[str, Any]]
 
 def cninfo_periodic_reports(code: str, page_size: int = 20) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return hkex_periodic_reports(normalized, page_size)
     is_sh = normalized.startswith(("6", "9"))
     payload = urllib.parse.urlencode(
         {
@@ -1602,16 +2037,38 @@ def download_pdf_document(code: str, *, source: str, doc_id: str, url: str, titl
     path = document_cache_dir(normalized) / filename
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() or path.stat().st_size < 1024:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": UA,
-                "Referer": "https://data.eastmoney.com/" if source == "research" else "https://www.cninfo.com.cn/",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=60) as response:
-            content_type = response.headers.get("Content-Type", "")
-            data = response.read()
+        candidate_urls = [url]
+        if "www1.hkexnews.hk/" in url:
+            candidate_urls.append(url.replace("www1.hkexnews.hk/", "www.hkexnews.hk/", 1))
+        last_error: Exception | None = None
+        data = b""
+        content_type = ""
+        for candidate_url in candidate_urls:
+            for attempt in range(3):
+                try:
+                    if "hkexnews.hk" in candidate_url:
+                        referer = "https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh"
+                    elif source == "research":
+                        referer = "https://data.eastmoney.com/"
+                    else:
+                        referer = "https://www.cninfo.com.cn/"
+                    req = urllib.request.Request(
+                        candidate_url,
+                        headers={"User-Agent": UA, "Referer": referer},
+                    )
+                    with urllib.request.urlopen(req, timeout=90) as response:
+                        content_type = response.headers.get("Content-Type", "")
+                        data = response.read()
+                    if data:
+                        break
+                except Exception as exc:
+                    last_error = exc
+                    if attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+            if data:
+                break
+        if not data:
+            raise RuntimeError(f"PDF 下载失败：{title}；{last_error}") from last_error
         if not data.startswith(b"%PDF") and "pdf" not in content_type.lower():
             raise RuntimeError(f"PDF 下载失败：{title}")
         path.write_bytes(data)
@@ -1833,9 +2290,13 @@ def analyze_research_report_text(text: str) -> dict[str, Any]:
 
 IMPORTANT_ANNOUNCEMENT_KEYWORDS = [
     "分红",
+    "股息",
     "利润分配",
+    "溢利分派",
     "回购",
+    "購回",
     "股权激励",
+    "股份獎勵",
     "员工持股",
     "减持",
     "增持",
@@ -1844,22 +2305,38 @@ IMPORTANT_ANNOUNCEMENT_KEYWORDS = [
     "解禁",
     "限售",
     "处罚",
+    "處罰",
     "监管",
+    "監管",
     "问询",
+    "查詢",
     "回复",
+    "回覆",
     "诉讼",
+    "訴訟",
     "仲裁",
     "担保",
+    "擔保",
     "关联交易",
+    "關連交易",
     "重大合同",
+    "重大合約",
     "对外投资",
+    "投資",
     "收购",
+    "收購",
     "并购",
+    "合併",
     "资产重组",
+    "資產重組",
     "业绩预告",
+    "盈利預告",
     "业绩快报",
+    "業績",
     "董事",
     "高级管理人员",
+    "高級管理人員",
+    "發行債務證券",
 ]
 
 LOW_VALUE_ANNOUNCEMENT_KEYWORDS = [
@@ -1869,6 +2346,11 @@ LOW_VALUE_ANNOUNCEMENT_KEYWORDS = [
     "会议资料",
     "章程",
     "规则",
+    "翌日披露報表",
+    "翌日披露报表",
+    "月報表",
+    "月报表",
+    "董事會會議召開日期",
 ]
 
 
@@ -2114,8 +2596,14 @@ def build_document_texts(
 
     annual_reports = cninfo_annual_reports(normalized, DOCUMENT_ANNUAL_REPORT_FETCH)
     periodic_reports = cninfo_periodic_reports(normalized, DOCUMENT_LATEST_PERIODIC_FETCH)
-    research_reports = eastmoney_reports(normalized, DOCUMENT_RESEARCH_REPORT_FETCH)
-    announcements = cninfo_announcements(normalized, 20)
+    try:
+        research_reports = eastmoney_reports(normalized, DOCUMENT_RESEARCH_REPORT_FETCH)
+    except Exception:
+        research_reports = []
+    try:
+        announcements = cninfo_announcements(normalized, 20)
+    except Exception:
+        announcements = []
     documents: list[dict[str, Any]] = []
     annual_targets = [item for item in annual_reports[:DOCUMENT_ANNUAL_REPORT_TARGET] if item.get("pdf_url")]
     annual_report_ids = {str(item.get("announcement_id") or item.get("pdf_url") or "") for item in annual_targets}
@@ -2158,7 +2646,7 @@ def build_document_texts(
             "kind": "annual_report",
             "title": item.get("title", ""),
             "date": item.get("date", ""),
-            "source": "巨潮资讯",
+            "source": item.get("source") or "巨潮资讯",
             "url": item.get("url", ""),
             "pdf_url": item.get("pdf_url", ""),
         }
@@ -2188,7 +2676,7 @@ def build_document_texts(
             "kind": "latest_periodic_report",
             "title": item.get("title", ""),
             "date": item.get("date", ""),
-            "source": "巨潮资讯",
+            "source": item.get("source") or "巨潮资讯",
             "url": item.get("url", ""),
             "pdf_url": item.get("pdf_url", ""),
         }
@@ -2248,7 +2736,7 @@ def build_document_texts(
             "kind": "announcement",
             "title": item.get("title", ""),
             "date": item.get("date", ""),
-            "source": item.get("type", "") or "巨潮公告",
+            "source": item.get("source") or item.get("type", "") or "巨潮公告",
             "url": item.get("url", ""),
             "pdf_url": item.get("pdf_url", ""),
         }
@@ -3059,11 +3547,11 @@ TYPE_PROFILES = {
 
 TYPE_KEYWORDS = [
     ("financial", ["银行", "保险", "证券", "券商", "多元金融", "金融"]),
-    ("utility_dividend", ["电力", "水电", "水力发电", "发电", "核电", "水务", "燃气", "高速", "公路", "铁路", "机场", "公用事业"]),
+    ("utility_dividend", ["电力", "水电", "水力发电", "发电", "核电", "水务", "燃气", "高速", "公路", "铁路", "机场", "公用事业", "电讯", "电信", "通信运营", "无线电信"]),
     ("cyclical", ["煤炭", "有色", "钢铁", "化工", "石油", "航运", "港口", "稀土", "金属", "采掘", "水泥", "建材", "建筑材料", "农业", "养殖", "畜牧", "猪肉", "生猪", "饲料"]),
     ("construction_infrastructure", ["房地产", "地产", "房屋开发", "住宅开发", "园区开发", "物业", "基础建设", "工程建设", "建筑", "基建", "装饰", "PPP", "水利建设"]),
     ("healthcare", ["医药", "医疗", "CXO", "创新药", "生物制品", "医疗器械", "化学制药"]),
-    ("software_light_asset", ["软件", "互联网", "游戏", "信息技术", "IT服务", "计算机应用", "软件开发", "软件服务"]),
+    ("software_light_asset", ["软件", "互联网", "游戏", "信息技术", "IT服务", "计算机应用", "软件开发", "软件服务", "电子商务", "互动媒体", "数字平台", "网络平台", "云服务", "云设施", "技术基础设施", "数字媒体"]),
     ("manufacturing_growth", ["半导体", "新能源", "电池", "光伏", "机器人", "高端制造", "汽车零部件", "汽车", "乘用车", "整车", "军工", "机械", "电子", "计算机设备", "安防设备", "通信设备", "消费电子", "智能硬件", "电网设备", "电力设备", "输变电设备", "智能电网", "特高压", "家电零部件", "汽车热管理", "机器人执行器", "空气能热泵"]),
     ("consumer_brand", ["白酒", "食品", "饮料", "家电", "消费", "旅游", "酒店", "免税", "调味", "零售"]),
 ]
@@ -3105,17 +3593,26 @@ def merge_profile(profile_id: str, rationale: str) -> dict[str, Any]:
 
 def classify_company(company: dict[str, Any], concepts: dict[str, Any]) -> dict[str, Any]:
     industry = str(company.get("industry") or "")
+    business_text = " ".join(
+        str(company.get(key) or "") for key in ("main_business", "company_profile")
+    )
     tags = concepts.get("tags") or []
     primary_tags = [str(tag) for tag in tags[:3]]
-    primary_text = " ".join([industry] + primary_tags)
+    primary_text = " ".join([industry] + primary_tags + [business_text])
     tag_text = " ".join(str(tag) for tag in tags)
     for profile_id, keywords in TYPE_KEYWORDS:
         exclusions = TYPE_KEYWORD_EXCLUSIONS.get(profile_id, [])
-        if any(exclusion in primary_text for exclusion in exclusions):
+        match_text = " ".join([industry] + primary_tags) if profile_id == "financial" else primary_text
+        if any(exclusion in match_text for exclusion in exclusions):
             continue
-        matched = [keyword for keyword in keywords if keyword and keyword in primary_text]
+        matched = [keyword for keyword in keywords if keyword and keyword in match_text]
         if matched:
-            source = "行业" if any(keyword in industry for keyword in matched) else "核心标签"
+            if any(keyword in industry for keyword in matched):
+                source = "行业"
+            elif any(keyword in " ".join(primary_tags) for keyword in matched):
+                source = "核心标签"
+            else:
+                source = "主营业务"
             return merge_profile(profile_id, f"{source}命中主业关键词：{', '.join(matched[:3])}")
     for profile_id, keywords in CONCEPT_FALLBACK_KEYWORDS:
         if profile_id == "financial":
@@ -3140,6 +3637,15 @@ def classify_company(company: dict[str, Any], concepts: dict[str, Any]) -> dict[
 
 def metric(value: Any, unit: str = "", digits: int = 2, source: str = "") -> dict[str, Any]:
     return {"value": safe_round(to_float(value), digits), "unit": unit, "source": source}
+
+
+def currency_amount_unit(currency: Any, scale: str = "亿") -> str:
+    text = str(currency or "").upper()
+    if "HKD" in text or "港元" in text:
+        return f"{scale}港元"
+    if "USD" in text or "美元" in text:
+        return f"{scale}美元"
+    return f"{scale}元"
 
 
 def text_metric(value: Any, unit: str = "", source: str = "") -> dict[str, Any]:
@@ -4215,7 +4721,11 @@ def build_financial_scorecards(
                 "PE历史分位": metric(pe_history_percentile, "%", source=pe_history.get("label", "")),
                 "PB": metric(quote.get("pb"), "倍", source=quote_label),
                 "年报ROE": metric(roe_latest, "%", source=latest_annual_income_label),
-                "总市值": metric(quote.get("market_cap_yi"), "亿", source=quote_label),
+                "总市值": metric(
+                    quote.get("market_cap_yi"),
+                    currency_amount_unit(quote.get("currency")),
+                    source=quote_label,
+                ),
             },
             "evidence": ["金融估值更重视 PB 与 ROE 配合，PE 仅作辅助。"] + grade_notes(
                 [(label, score) for label, score, _ in valuation_grade_items]
@@ -4840,14 +5350,18 @@ def build_scorecards(
                 "PE历史分位": metric(pe_history_percentile, "%", source=pe_history.get("label", "")),
                 "最新年报净利润": metric(
                     latest_annual_profit / 100000000 if latest_annual_profit is not None else None,
-                    "亿",
+                    currency_amount_unit(latest_annual_income.get("_currency")),
                     source=latest_annual_income_label,
                 ),
                 "PB": metric(quote.get("pb"), "倍", source=quote_label),
                 "股息率估算": metric(dividend_yield, "%", source="近12个月分红/现价"),
                 pe_growth_ratio_label: metric(pe_growth_ratio, "倍", source=pe_growth_ratio_source),
                 "PB/ROE": metric(pb_roe_ratio, "倍", source=latest_annual_income_label),
-                "总市值": metric(quote.get("market_cap_yi"), "亿", source=quote_label),
+                "总市值": metric(
+                    quote.get("market_cap_yi"),
+                    currency_amount_unit(quote.get("currency")),
+                    source=quote_label,
+                ),
             },
             "valuation_components": valuation_components,
             "evidence": [
@@ -4876,7 +5390,7 @@ def build_scorecards(
                 "PE异常": {"value": "否" if quote.get("pe_ttm") is None or quote.get("pe_ttm") > 0 else "是", "unit": "", "source": quote_label},
                 "年报净利润": metric(
                     latest_annual_profit / 100000000 if latest_annual_profit is not None else None,
-                    "亿",
+                    currency_amount_unit(latest_annual_income.get("_currency")),
                     source=latest_annual_income_label,
                 ),
                 "年报净利增速": metric(latest_annual_profit_yoy * 100 if latest_annual_profit_yoy is not None else None, "%", source=latest_annual_income_label),
@@ -4915,6 +5429,7 @@ class ResearchBundle:
 
     def to_dict(self) -> dict[str, Any]:
         extended = {result["name"]: result["data"] for result in self.extended_results if result["ok"]}
+        canonical_code = self.quote.get("canonical_code") or normalize_code(str(self.quote.get("code") or ""))
         company_type = classify_company(extended.get("company") or {}, extended.get("concepts") or {})
         scores = build_scorecards(
             self.quote,
@@ -4966,6 +5481,7 @@ class ResearchBundle:
         display_conclusion = research_conclusion(display_score, len(numeric_scores), short_flags) if core_ready else "建档中，核心数据未齐"
 
         return {
+            "code": canonical_code,
             "quote": self.quote,
             "company": extended.get("company") or {},
             "company_type": {
@@ -7047,7 +7563,17 @@ def build_research(code: str, *, schedule_updates: bool = True) -> dict[str, Any
     refresh_scheduled = schedule_refresh(normalized) if schedule_updates and refresh_needed else False
     results = cache_snapshot(normalized)
     result_map = {item["name"]: item for item in results}
-    quote = result_map["quote"]["data"] if result_map["quote"]["ok"] else {"code": normalized, "name": normalized}
+    quote = (
+        result_map["quote"]["data"]
+        if result_map["quote"]["ok"]
+        else {
+            "code": display_code(normalized),
+            "canonical_code": normalized,
+            "market": "HK" if is_hk_code(normalized) else market_prefix(normalized).upper(),
+            "currency": "HKD" if is_hk_code(normalized) else "CNY",
+            "name": display_code(normalized),
+        }
+    )
     income_statement = result_map["income_statement"]["data"] if result_map["income_statement"]["ok"] else []
     balance_sheet = result_map["balance_sheet"]["data"] if result_map["balance_sheet"]["ok"] else []
     cash_flow = result_map["cash_flow"]["data"] if result_map["cash_flow"]["ok"] else []

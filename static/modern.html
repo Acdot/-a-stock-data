@@ -36,7 +36,15 @@
         <form id="search-form" class="search">
           <label for="stock-code">股票代码</label>
           <div class="search-control">
-            <input id="stock-code" name="code" inputmode="numeric" maxlength="6" value="600519" aria-label="股票代码" />
+            <input
+              id="stock-code"
+              name="code"
+              inputmode="text"
+              maxlength="10"
+              value="600519"
+              placeholder="A股 600519 / 港股 00700"
+              aria-label="股票代码"
+            />
             <button type="submit">查询</button>
           </div>
         </form>

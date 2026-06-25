@@ -34,8 +34,18 @@ const el = {
   riskContent: document.querySelector("#risk-content"),
 };
 
+function normalizeStockCode(value) {
+  const text = String(value || "").trim().toUpperCase().replaceAll(" ", "");
+  if (/^\d{6}$/.test(text)) return text;
+  const match = text.match(/^(?:HK)?(\d{1,5})(?:\.HK)?$/);
+  if (!match) return null;
+  const digits = match[1].padStart(5, "0");
+  return digits === "00000" ? null : `HK${digits}`;
+}
+
 const savedCode = window.localStorage.getItem("modernStockCode");
-if (/^\d{6}$/.test(savedCode || "")) codeInput.value = savedCode;
+const normalizedSavedCode = normalizeStockCode(savedCode);
+if (normalizedSavedCode) codeInput.value = normalizedSavedCode;
 
 let currentCode = codeInput.value;
 let currentData = null;
@@ -698,7 +708,7 @@ function render(data) {
   el.stockCode.textContent = quote.code || data.code || "-";
   el.stockName.textContent = quote.name || company.name || "-";
   el.companyTypeChip.textContent = companyType.name || "";
-  el.companyMeta.textContent = company.industry || "行业分类待补充";
+  el.companyMeta.textContent = [company.industry, company.market || quote.market].filter(Boolean).join(" · ") || "行业分类待补充";
   const dates = data.data_dates || {};
   const freshness = [
     dates.quote_as_of ? `行情 ${shortDate(dates.quote_as_of)}` : "",
@@ -706,7 +716,7 @@ function render(data) {
     dates.latest_announcement ? `公告 ${shortDate(dates.latest_announcement)}` : "",
   ].filter(Boolean);
   el.dataFreshness.textContent = freshness.join("  ·  ");
-  el.stockPrice.textContent = n(quote.price, 2);
+  el.stockPrice.textContent = `${quote.currency === "HKD" ? "HK$ " : ""}${n(quote.price, 2)}`;
   el.stockChange.textContent = `${n(quote.change_amount, 2)} / ${pct(quote.change_percent)}`;
   el.stockChange.className = change >= 0 ? "up" : "down";
   el.totalScore.textContent =
@@ -767,7 +777,7 @@ async function loadV2(code, { hideResult = true } = {}) {
   setLoading(true);
   if (hideResult) resultBox.hidden = true;
   try {
-    const response = await fetch(`/api/v2-score/${code}`);
+    const response = await fetch(`/api/v2-score/${encodeURIComponent(code)}`);
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || "读取失败");
     render(data);
@@ -779,7 +789,7 @@ async function loadV2(code, { hideResult = true } = {}) {
 }
 
 async function getJobStatus(code) {
-  const response = await fetch(`/api/v2-job/${code}`);
+  const response = await fetch(`/api/v2-job/${encodeURIComponent(code)}`);
   const data = await response.json();
   if (!response.ok) throw new Error(data.detail || "任务状态读取失败");
   return data;
@@ -821,7 +831,7 @@ async function resumeV2Job(code) {
 async function startV2Job(code) {
   stopJobPolling();
   el.aiButton.disabled = true;
-  const response = await fetch(`/api/v2-job/${code}`, { method: "POST" });
+  const response = await fetch(`/api/v2-job/${encodeURIComponent(code)}`, { method: "POST" });
   const job = await response.json();
   if (!response.ok) throw new Error(job.detail || "完整评分任务启动失败");
   renderJobProgress(job);
@@ -835,11 +845,12 @@ async function startV2Job(code) {
 
 form.addEventListener("submit", (event) => {
   event.preventDefault();
-  const code = codeInput.value.trim();
-  if (!/^\d{6}$/.test(code)) {
-    setStatus("请输入 6 位股票代码", "error");
+  const code = normalizeStockCode(codeInput.value);
+  if (!code) {
+    setStatus("请输入 6 位 A 股代码，或港股代码（如 00700）", "error");
     return;
   }
+  codeInput.value = code;
   stopJobPolling();
   currentCode = code;
   window.localStorage.setItem("modernStockCode", code);
