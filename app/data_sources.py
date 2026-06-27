@@ -40,6 +40,7 @@ CACHE_TTL_SECONDS = {
     "reports": 21600,
     "document_texts": 604800,
     "dividends": 86400,
+    "buybacks": 86400,
     "holders": 86400,
     "lockup": 21600,
     "announcements": 21600,
@@ -62,6 +63,7 @@ CACHE_LABELS = {
     "reports": "研报",
     "document_texts": "年报/研报原文",
     "dividends": "分红",
+    "buybacks": "回购",
     "holders": "股东户数",
     "lockup": "解禁",
     "announcements": "公告",
@@ -119,6 +121,7 @@ CACHE_ITEM_VERSIONS = {
     "ai_evidence_review": 5,
     "ai_subjective_score": 4,
     "ai_v2_score": 1,
+    "buybacks": 1,
     "announcements": 5,
     "news": 1,
     "margin": 1,
@@ -287,8 +290,8 @@ def write_cache(code: str, name: str, data: Any) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
-def cached_call(code: str, name: str, fn: Callable[[], Any]) -> dict[str, Any]:
-    fresh_cache = read_cache(code, name, allow_stale=False)
+def cached_call(code: str, name: str, fn: Callable[[], Any], *, force: bool = False) -> dict[str, Any]:
+    fresh_cache = None if force else read_cache(code, name, allow_stale=False)
     if fresh_cache is not None:
         return {
             "name": name,
@@ -376,6 +379,7 @@ def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
         ("concepts", lambda: eastmoney_concept_blocks(normalized)),
         ("reports", lambda: eastmoney_reports(normalized, 12)),
         ("dividends", lambda: dividend_history(normalized, 8)),
+        ("buybacks", lambda: buyback_history(normalized, 12)),
         ("holders", lambda: holder_num_change(normalized, 8)),
         ("lockup", lambda: lockup_expiry(normalized, 120)),
         ("announcements", lambda: cninfo_announcements(normalized, announcement_limit)),
@@ -385,19 +389,19 @@ def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
     ]
 
 
-def refresh_code_data(code: str) -> list[dict[str, Any]]:
+def refresh_code_data(code: str, *, force: bool = False) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
     jobs = source_jobs(normalized)
     job_map = dict(jobs)
     with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(cached_call, normalized, name, fn) for name, fn in jobs]
+        futures = [pool.submit(cached_call, normalized, name, fn, force=force) for name, fn in jobs]
         results = [future.result() for future in futures]
 
     for index, result in enumerate(results):
         if result["ok"]:
             continue
         time.sleep(1)
-        retry = cached_call(normalized, result["name"], job_map[result["name"]])
+        retry = cached_call(normalized, result["name"], job_map[result["name"]], force=force)
         if retry["ok"]:
             retry["error"] = f"首次失败后重试成功；首次错误：{result['error']}"
             results[index] = retry
@@ -551,6 +555,19 @@ def v2_job_status(code: str) -> dict[str, Any]:
         }
     with V2_JOB_LOCK:
         running = normalized in V2_RUNNING_CODES
+    if current.get("status") == "completed":
+        cached_score = read_cache(normalized, "ai_v2_score", allow_stale=False)
+        cached_data = (cached_score or {}).get("data") or {}
+        if not valid_cached_v2_ai_score(cached_data):
+            current = update_v2_job(
+                normalized,
+                status="interrupted",
+                stage="ai_cache_invalid",
+                stage_label="AI评分缓存需重新生成",
+                progress=0,
+                detail="上次AI返回格式异常，已忽略旧缓存，请重新生成完整AI评分。",
+                result_ready=False,
+            )
     if current.get("status") in ("queued", "running") and not running:
         current = update_v2_job(
             normalized,
@@ -577,7 +594,7 @@ def schedule_v2_job(code: str, *, force: bool = False) -> dict[str, Any]:
             not force
             and current.get("status") == "completed"
             and current.get("rubric_version") == V2_RUBRIC_VERSION
-            and cached_data.get("rubric_version") == V2_RUBRIC_VERSION
+            and valid_cached_v2_ai_score(cached_data)
         ):
             return {**current, "accepted": False, "already_completed": True}
         V2_RUNNING_CODES.add(normalized)
@@ -624,7 +641,7 @@ def run_v2_job(code: str, *, force: bool = False) -> None:
             progress=5,
             detail="更新行情、财务三表和公司资料",
         )
-        refresh_results = refresh_code_data(normalized)
+        refresh_results = refresh_code_data(normalized, force=force)
         missing_core = [
             CACHE_LABELS.get(item["name"], item["name"])
             for item in refresh_results
@@ -1543,6 +1560,150 @@ def dividend_history(code: str, page_size: int = 10) -> list[dict[str, Any]]:
     ]
 
 
+BUYBACK_PROGRESS_LABELS = {
+    "001": "董事会预案",
+    "002": "股东大会通过",
+    "003": "股东大会否决",
+    "004": "实施中",
+    "005": "停止实施",
+    "006": "完成实施",
+}
+
+
+def parse_ymd(value: Any) -> date | None:
+    text = str(value or "")[:10]
+    if not text:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def buyback_history(code: str, page_size: int = 12) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return []
+    rows = eastmoney_datacenter(
+        "RPTA_WEB_GETHGLIST_NEW",
+        filter_str=f'(DIM_SCODE="{normalized}")',
+        page_size=page_size,
+        sort_columns="UPD,DIM_DATE,DIM_SCODE",
+        sort_types="-1,-1,1",
+    )
+    parsed: list[dict[str, Any]] = []
+    for row in rows:
+        progress_code = str(row.get("REPURPROGRESS") or "")
+        parsed.append(
+            {
+                "date": str(row.get("DIM_DATE") or row.get("LBRQ") or "")[:10],
+                "notice_date": str(row.get("NOTICEDATE") or row.get("UPDATEDATE") or row.get("UPD") or "")[:10],
+                "finish_date": str(row.get("FINISHDATE") or row.get("EDATE") or "")[:10],
+                "start_date": str(row.get("REPURSTARTDATE") or "")[:10],
+                "progress_code": progress_code,
+                "progress": BUYBACK_PROGRESS_LABELS.get(progress_code, progress_code),
+                "amount": to_float(row.get("REPURAMOUNT") or row.get("ZJJE")),
+                "shares": to_float(row.get("REPURNUM") or row.get("ZJSL")),
+                "avg_price": to_float(row.get("ZJJG") or row.get("HGJG_VAG")),
+                "plan_amount_lower": to_float(row.get("REPURAMOUNTLOWER")),
+                "plan_amount_upper": to_float(row.get("REPURAMOUNTLIMIT")),
+                "objective": row.get("REPUROBJECTIVE") or "",
+                "remark": row.get("REMARK") or row.get("BZ") or "",
+                "market_cap": to_float(row.get("ZSZ")),
+            }
+        )
+    return parsed
+
+
+def buyback_effective_factor(item: dict[str, Any]) -> tuple[float, str]:
+    amount = to_float(item.get("amount"))
+    if amount is None or amount <= 0:
+        return 0.0, "无实际回购金额"
+    progress_code = str(item.get("progress_code") or "")
+    if progress_code not in ("004", "006"):
+        return 0.0, f"回购进度为{item.get('progress') or '未实施'}"
+    text = " ".join(
+        str(item.get(key) or "")
+        for key in ("objective", "remark", "progress")
+    )
+    completion_factor = 1.0 if progress_code == "006" else 0.8
+    direct_cancel = any(
+        term in text
+        for term in (
+            "用于注销",
+            "用于依法注销",
+            "回购股份将用于注销",
+            "回购股份用于注销",
+            "注销并减少",
+            "减少注册资本",
+            "减少公司注册资本",
+            "减少公司股本",
+        )
+    )
+    incentive_use = any(term in text for term in ("股权激励", "员工持股", "库存股", "激励计划"))
+    if direct_cancel:
+        return completion_factor, "注销/减少注册资本用途"
+    if incentive_use:
+        return 0.25 * completion_factor, "员工持股/股权激励用途，弱计入"
+    return 0.6 * completion_factor, "已实施但未明确注销，折算计入"
+
+
+def shareholder_cash_return_summary(
+    dividend_yield: float | None,
+    buybacks: list[dict[str, Any]],
+    quote: dict[str, Any],
+) -> dict[str, Any]:
+    cutoff = date.today() - timedelta(days=370)
+    market_cap = to_float(quote.get("market_cap_yi"))
+    if market_cap is not None:
+        market_cap *= 100000000
+    if not market_cap:
+        market_cap = next((to_float(row.get("market_cap")) for row in buybacks if to_float(row.get("market_cap"))), None)
+
+    raw_amount = 0.0
+    effective_amount = 0.0
+    counted: list[dict[str, Any]] = []
+    for row in buybacks or []:
+        event_date = (
+            parse_ymd(row.get("finish_date"))
+            or parse_ymd(row.get("notice_date"))
+            or parse_ymd(row.get("date"))
+        )
+        if event_date and event_date < cutoff:
+            continue
+        amount = to_float(row.get("amount"))
+        factor, reason = buyback_effective_factor(row)
+        if amount is None or amount <= 0 or factor <= 0:
+            continue
+        raw_amount += amount
+        effective_amount += amount * factor
+        counted.append(
+            {
+                "date": event_date.strftime("%Y-%m-%d") if event_date else "",
+                "amount": safe_round(amount / 100000000),
+                "factor": safe_round(factor, 2),
+                "reason": reason,
+            }
+        )
+
+    buyback_yield = effective_amount / market_cap * 100 if market_cap and effective_amount else None
+    total_yield = None
+    if dividend_yield is not None or buyback_yield is not None:
+        total_yield = (dividend_yield or 0) + (buyback_yield or 0)
+    source = "近12个月分红 + 结构化已实施回购"
+    if not counted:
+        source = "近12个月分红；未取得可计入的已实施回购"
+    return {
+        "dividend_yield": dividend_yield,
+        "buyback_yield": buyback_yield,
+        "total_yield": total_yield,
+        "effective_buyback_amount": effective_amount if effective_amount else None,
+        "raw_buyback_amount": raw_amount if raw_amount else None,
+        "counted": counted[:5],
+        "source": source,
+    }
+
+
 def holder_num_change(code: str, page_size: int = 8) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
     if is_hk_code(normalized):
@@ -2174,7 +2335,7 @@ RESEARCH_TOPIC_RULES = [
     ("growth_drivers", "增长驱动", ["增长", "驱动", "放量", "提价", "新品", "渠道", "扩张", "需求", "动销", "改革"]),
     ("industry_view", "行业判断", ["行业", "需求", "竞争", "价格", "库存", "景气", "周期", "政策", "消费"]),
     ("moat_competition", "护城河与竞争", ["品牌", "渠道", "竞争优势", "市占率", "定价权", "高端", "份额", "壁垒", "龙头", "CRDMO", "CDMO", "CRO", "端到端", "一体化", "客户粘性", "客户信任", "TIDES"]),
-    ("forecast_valuation", "盈利预测与估值", ["盈利预测", "业绩预测", "EPS", "PE", "估值", "目标价", "DCF", "股息率"]),
+    ("forecast_valuation", "盈利预测与估值", ["盈利预测", "业绩预测", "EPS", "PE", "估值", "目标价", "DCF", "股息率", "回购"]),
     ("catalysts", "催化剂与跟踪点", ["催化", "展望", "改革", "新品", "价格", "渠道", "分红", "回购", "预期"]),
     ("risk_assumptions", "风险与假设", ["风险提示", "风险因素", "不及预期", "假设", "下行风险", "宏观经济", "消费信心", "国际贸易", "监管环境", "地缘", "出口管制", "制裁", "生物安全", "政策超预期"]),
 ]
@@ -4036,6 +4197,10 @@ def build_event_research_bundle(code: str, research: dict[str, Any]) -> dict[str
         result = cached_call(normalized, "dividends", lambda: dividend_history(normalized, 8))
         if result.get("ok"):
             external["dividends"] = result.get("data") or []
+    if not external.get("buybacks"):
+        result = cached_call(normalized, "buybacks", lambda: buyback_history(normalized, 12))
+        if result.get("ok"):
+            external["buybacks"] = result.get("data") or []
     if not external.get("holders"):
         result = cached_call(normalized, "holders", lambda: holder_num_change(normalized, 8))
         if result.get("ok"):
@@ -4361,7 +4526,7 @@ def governance_capital_card(
         "evidence": [
             f"公司使用{profile['name']}，规则只评价已发生的资本配置结果、股东利益保护和治理事实。",
             "战略一致性、并购逻辑、扩产纪律和管理层纠错能力由AI结合多年材料评价。",
-            "当前股息率不在本模块重复计分；这里只评价多年分红连续性。",
+            "当前股东现金回报率不在本模块重复计分；这里只评价多年分红/回购政策的连续性。",
         ]
         + grade_notes(
             [
@@ -4884,10 +5049,7 @@ def build_scorecards(
         cutoff = date.today() - timedelta(days=370)
         annual_dividend_per_share = 0.0
         for dividend in extended.get("dividends") or []:
-            try:
-                dividend_date = datetime.strptime(str(dividend.get("date", ""))[:10], "%Y-%m-%d").date()
-            except ValueError:
-                dividend_date = None
+            dividend_date = parse_ymd(dividend.get("date"))
             bonus = to_float(dividend.get("bonus_rmb"))
             if bonus is None:
                 continue
@@ -4897,6 +5059,15 @@ def build_scorecards(
             latest_bonus = to_float((extended.get("dividends") or [{}])[0].get("bonus_rmb"))
             annual_dividend_per_share = (latest_bonus or 0) / 10
         dividend_yield = annual_dividend_per_share / float(quote["price"]) * 100 if annual_dividend_per_share else None
+
+    shareholder_return = shareholder_cash_return_summary(
+        dividend_yield,
+        extended.get("buybacks") or [],
+        quote,
+    )
+    shareholder_cash_return_yield = shareholder_return.get("total_yield")
+    buyback_yield = shareholder_return.get("buyback_yield")
+    effective_buyback_amount = shareholder_return.get("effective_buyback_amount")
 
     lockup_data = extended.get("lockup") or {}
     lockup_unavailable = bool(lockup_data.get("unavailable"))
@@ -4926,7 +5097,7 @@ def build_scorecards(
         for v in [annual_gross_margin_avg, annual_net_margin_avg, annual_roe_latest, annual_cash_profit_avg]
     )
     valuation_available = sum(
-        v is not None for v in [quote.get("pe_ttm"), quote.get("pb"), dividend_yield]
+        v is not None for v in [quote.get("pe_ttm"), quote.get("pb"), shareholder_cash_return_yield]
     )
     risk_available = sum(
         v is not None
@@ -5071,7 +5242,7 @@ def build_scorecards(
             ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"], thresholds["pe_max"] * 2), 0.35),
             ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
             ("PE/收入增长比", grade_pe_growth_ratio(to_float(quote.get("pe_ttm")), software_growth_anchor, 3.0, 6.0), 0.65),
-            ("股息率", grade_higher(dividend_yield, 1.5), 1.0),
+            ("股东现金回报率", grade_higher(shareholder_cash_return_yield, 1.5), 1.0),
         ]
         valuation_method = "软件轻资产估值规则"
     elif company_type_id == "manufacturing_growth":
@@ -5087,7 +5258,7 @@ def build_scorecards(
             ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
             ("PE/增长比", grade_positive_lower(pe_growth_ratio, 1.5, 3), 0.45),
             ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.35, 0.7), 0.20),
-            ("股息率", grade_higher(dividend_yield, 1.5), 1.0),
+            ("股东现金回报率", grade_higher(shareholder_cash_return_yield, 1.5), 1.0),
         ]
         valuation_method = "成长估值规则"
     elif company_type_id == "healthcare":
@@ -5102,7 +5273,7 @@ def build_scorecards(
             ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
             ("PE/增长比", grade_positive_lower(pe_growth_ratio, 1.8, 3.5), 0.45),
             ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.4, 0.8), 0.20),
-            ("股息率", grade_higher(dividend_yield, 1.5), 1.0),
+            ("股东现金回报率", grade_higher(shareholder_cash_return_yield, 1.5), 1.0),
         ]
         valuation_method = "医药估值规则"
     elif company_type_id == "cyclical":
@@ -5110,13 +5281,13 @@ def build_scorecards(
             (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
             (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
             ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
-            (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+            (f"股东现金回报率不低于 {safe_round(thresholds['dividend_yield'])}%", None if shareholder_cash_return_yield is None else shareholder_cash_return_yield > thresholds["dividend_yield"]),
         ]
         valuation_grade_items = [
             ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 0.70),
             ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.30),
             ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
-            ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.0),
+            ("股东现金回报率", grade_higher(shareholder_cash_return_yield, thresholds["dividend_yield"]), 1.0),
         ]
         valuation_method = "周期估值规则"
     elif company_type_id == "construction_infrastructure":
@@ -5124,24 +5295,24 @@ def build_scorecards(
             (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
             (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
             ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
-            (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+            (f"股东现金回报率不低于 {safe_round(thresholds['dividend_yield'])}%", None if shareholder_cash_return_yield is None else shareholder_cash_return_yield > thresholds["dividend_yield"]),
         ]
         valuation_grade_items = [
             ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 0.65),
             ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.35),
             ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
-            ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.0),
+            ("股东现金回报率", grade_higher(shareholder_cash_return_yield, thresholds["dividend_yield"]), 1.0),
         ]
         valuation_method = "地产基建估值规则"
     elif company_type_id in ("consumer_brand", "utility_dividend"):
         if company_type_id == "utility_dividend":
             valuation_checks = [
-                (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+                (f"股东现金回报率不低于 {safe_round(thresholds['dividend_yield'])}%", None if shareholder_cash_return_yield is None else shareholder_cash_return_yield > thresholds["dividend_yield"]),
                 (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
                 ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
             ]
             valuation_grade_items = [
-                ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.0),
+                ("股东现金回报率", grade_higher(shareholder_cash_return_yield, thresholds["dividend_yield"]), 1.0),
                 ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 1.0),
                 ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
             ]
@@ -5151,14 +5322,14 @@ def build_scorecards(
                 (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
                 ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
                 ("PE/增长比不高于 3.5", None if pe_growth_ratio is None else pe_growth_ratio < 3.5),
-                (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+                (f"股东现金回报率不低于 {safe_round(thresholds['dividend_yield'])}%", None if shareholder_cash_return_yield is None else shareholder_cash_return_yield > thresholds["dividend_yield"]),
                 ("PB/ROE 不高于 0.4", None if pb_roe_ratio is None else pb_roe_ratio < 0.4),
             ]
             valuation_grade_items = [
                 ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.35),
                 ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
                 ("PE/增长比", grade_positive_lower(pe_growth_ratio, 2.0, 4.0), 0.40),
-                ("股息率", grade_higher(dividend_yield, thresholds["dividend_yield"]), 1.0),
+                ("股东现金回报率", grade_higher(shareholder_cash_return_yield, thresholds["dividend_yield"]), 1.0),
                 ("PB/ROE", grade_positive_lower(pb_roe_ratio, 0.3, 0.6), 0.25),
             ]
             valuation_method = "品牌估值规则"
@@ -5167,13 +5338,13 @@ def build_scorecards(
             (f"PE 不高于 {safe_round(thresholds['pe_max'])} 倍", None if quote.get("pe_ttm") is None else 0 < quote["pe_ttm"] < thresholds["pe_max"]),
             ("PE 历史分位不高于 70%", None if pe_history_percentile is None else pe_history_percentile <= 70),
             (f"PB 不高于 {safe_round(thresholds['pb_max'])} 倍", None if quote.get("pb") is None else 0 < quote["pb"] < thresholds["pb_max"]),
-            (f"股息率不低于 {safe_round(thresholds['dividend_yield'])}%", None if dividend_yield is None else dividend_yield > thresholds["dividend_yield"]),
+            (f"股东现金回报率不低于 {safe_round(thresholds['dividend_yield'])}%", None if shareholder_cash_return_yield is None else shareholder_cash_return_yield > thresholds["dividend_yield"]),
         ]
         valuation_grade_items = [
             ("PE", grade_positive_lower(quote.get("pe_ttm"), thresholds["pe_max"] * 0.75, thresholds["pe_max"] * 1.25), 0.60),
             ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
             ("PB", grade_positive_lower(quote.get("pb"), thresholds["pb_max"] * 0.75, thresholds["pb_max"] * 1.25), 0.40),
-            ("股息率", grade_higher(dividend_yield, max(thresholds["dividend_yield"], 1.5)), 1.0),
+            ("股东现金回报率", grade_higher(shareholder_cash_return_yield, max(thresholds["dividend_yield"], 1.5)), 1.0),
         ]
         valuation_method = "通用估值规则"
     valuation_item_scores = {label: score for label, score, _ in valuation_grade_items}
@@ -5220,8 +5391,8 @@ def build_scorecards(
             "id": "shareholder_return",
             "name": "股东现金回报",
             "weight": 0.15,
-            "score": valuation_item_scores.get("股息率"),
-            "metric_names": ["股息率估算"],
+            "score": valuation_item_scores.get("股东现金回报率"),
+            "metric_names": ["股东现金回报率", "股息率估算", "有效回购收益率"],
         },
     ]
     valuation_available = sum(component["score"] is not None for component in valuation_components)
@@ -5355,6 +5526,13 @@ def build_scorecards(
                 ),
                 "PB": metric(quote.get("pb"), "倍", source=quote_label),
                 "股息率估算": metric(dividend_yield, "%", source="近12个月分红/现价"),
+                "有效回购收益率": metric(buyback_yield, "%", source=shareholder_return.get("source", "")),
+                "有效回购金额": metric(
+                    effective_buyback_amount / 100000000 if effective_buyback_amount is not None else None,
+                    currency_amount_unit(quote.get("currency")),
+                    source=shareholder_return.get("source", ""),
+                ),
+                "股东现金回报率": metric(shareholder_cash_return_yield, "%", source="股息率 + 有效回购收益率"),
                 pe_growth_ratio_label: metric(pe_growth_ratio, "倍", source=pe_growth_ratio_source),
                 "PB/ROE": metric(pb_roe_ratio, "倍", source=latest_annual_income_label),
                 "总市值": metric(
@@ -5368,10 +5546,11 @@ def build_scorecards(
                 f"公司类型：{company_type['name']}，PE 阈值为 {safe_round(thresholds['pe_max'])} 倍。",
                 "估值只评价当前价格，不重复评价财务质量；缺失维度不扣分，权重按可用维度重新分配。",
                 "前瞻估值暂由AI基于研报和最新报表解释，不使用未经结构化验证的预测数字参与规则分。",
+                "股东现金回报使用股息率 + 有效回购收益率；计划型回购不计入，员工持股/股权激励用途只弱计入。",
             ]
             + valuation_redline_notes
             + grade_notes(valuation_note_items),
-            "review_required": dividend_yield is None or profit_route_invalid,
+            "review_required": shareholder_cash_return_yield is None or profit_route_invalid,
         },
         governance_card,
         {
@@ -5819,9 +5998,52 @@ def parse_ai_json(text: str) -> dict[str, Any]:
         }
     if not isinstance(parsed, dict):
         return {"overall": str(parsed)[:300], "module_explanations": [], "watch_points": []}
+    parsed = unwrap_embedded_ai_json(parsed)
     parsed.setdefault("overall", "")
     parsed.setdefault("module_explanations", [])
     parsed.setdefault("watch_points", [])
+    return parsed
+
+
+def parse_json_object_text(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?", "", cleaned).strip()
+        cleaned = re.sub(r"```$", "", cleaned).strip()
+    if not (cleaned.startswith("{") and cleaned.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def has_meaningful_ai_value(value: Any) -> bool:
+    if value in (None, "", [], {}):
+        return False
+    if isinstance(value, dict):
+        return any(has_meaningful_ai_value(item) for item in value.values())
+    if isinstance(value, list):
+        return any(has_meaningful_ai_value(item) for item in value)
+    return True
+
+
+def unwrap_embedded_ai_json(parsed: dict[str, Any]) -> dict[str, Any]:
+    """Handle model responses that put the real JSON object inside a string field."""
+    for key in ("overall", "content", "result", "data"):
+        embedded = parse_json_object_text(parsed.get(key))
+        if not embedded:
+            continue
+        merged = dict(embedded)
+        for outer_key, outer_value in parsed.items():
+            if outer_key == key:
+                continue
+            if has_meaningful_ai_value(outer_value) and outer_key not in merged:
+                merged[outer_key] = outer_value
+        return merged
     return parsed
 
 
@@ -6527,7 +6749,7 @@ def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, An
     return result
 
 
-V2_RUBRIC_VERSION = "v2.6.2"
+V2_RUBRIC_VERSION = "v2.6.3"
 V2_DIMENSION_WEIGHTS = {
     "financial_resilience": 0.20,
     "moat_quality": 0.25,
@@ -6602,12 +6824,13 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
             "“留存利润增量回报代理”的口径是近五年净利润增量除以未分配利润增量，只用于观察留存资金对应的盈利改善，不代表实际投资回报率，也不等于股东现金回报。",
             "不得仅凭“留存利润增量回报代理”推断资金已投向高回报项目或已返还股东；项目用途必须由年报、公告或研报材料单独支持。",
             "公告标题或输入材料未发现处罚、关联交易、资金占用等事件时，只能写“当前材料未发现”，不得断言公司不存在该事项或治理完全合规。",
-            "当前股息率属于估值安全垫；治理与资本配置只能评价多年分红政策的连续性、可持续性和公平性，不得重复评价当前股息率。",
+            "当前股东现金回报率属于估值安全垫；治理与资本配置只能评价多年分红/回购政策的连续性、可持续性和公平性，不得重复评价当前现金回报率。",
             "不能因为没有发现负面公告就给治理满分；证据不足时保持中性，并明确指出缺少审计意见、关联交易、回购用途或项目兑现材料。",
             "政策、地缘、客户集中、技术替代、诉讼等重大风险应放入risk_alerts；除非它直接反映治理失职，否则不作为治理与资本配置的普通扣分项。",
             "估值安全垫和财务抗压性不由AI重新打分，只由规则分决定。",
             "估值安全垫只评价当前价格是否划算，不得把品牌、毛利率、资产负债率等公司质量再次作为估值加减分理由。",
             "估值安全垫点评必须覆盖历史估值位置、当前估值与增长匹配、前瞻估值、股东现金回报四个维度；没有可靠预测数字时明确写材料不足，不得编造预测PE、EPS或目标价。",
+            "股东现金回报必须区分股息率、已实施且有效的回购、注销式回购、员工持股/股权激励用途回购；不得把计划回购额度当成已经实现的现金回报。",
             "前瞻估值需要优先使用多篇研报的盈利预测与估值专题、最新一期季报/半年报经营变化；区分盈利预测本身和估值倍数假设。",
             "估值情景只输出悲观、基准、乐观三种定性或区间判断，并分别写清触发条件、估值含义和主要风险，不得给出买入卖出建议。",
             "财务抗压性只做解释，不重新打分：逐项解释核心指标数值形成原因、该数值对偿债/现金流安全的含义，以及它为什么支撑或拖累规则总分。",
@@ -6711,6 +6934,7 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
+    raw = unwrap_embedded_ai_json(raw)
     raw_dimensions = raw.get("dimensions") if isinstance(raw.get("dimensions"), list) else []
     allowed = {"moat_quality", "growth_potential", "governance_capital"}
     dimensions: dict[str, Any] = {}
@@ -6919,6 +7143,38 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def is_malformed_v2_ai_score(score: Any) -> bool:
+    if not isinstance(score, dict):
+        return True
+    overall = str(score.get("overall") or "").strip()
+    if overall.startswith("{") and any(
+        token in overall
+        for token in [
+            '"financial_resilience_review"',
+            '"moat_quality_review"',
+            '"growth_potential_review"',
+            '"valuation_safety_review"',
+            '"governance_capital_review"',
+            '"dimensions"',
+        ]
+    ):
+        return True
+    review_keys = [
+        "financial_resilience_review",
+        "moat_quality_review",
+        "growth_potential_review",
+        "valuation_safety_review",
+        "governance_capital_review",
+    ]
+    has_review = any(has_meaningful_ai_value(score.get(key)) for key in review_keys)
+    has_dimensions = has_meaningful_ai_value(score.get("dimensions"))
+    return bool(overall) and not has_review and not has_dimensions
+
+
+def valid_cached_v2_ai_score(data: dict[str, Any]) -> bool:
+    return data.get("rubric_version") == V2_RUBRIC_VERSION and not is_malformed_v2_ai_score(data.get("score"))
+
+
 def compact_topic_payload(topics: list[dict[str, Any]], *, limit: int, snippet_limit: int = 2, snippet_chars: int = 260) -> list[dict[str, Any]]:
     compacted: list[dict[str, Any]] = []
     for topic in topics[:limit]:
@@ -7039,7 +7295,7 @@ def build_ai_v2_score(code: str, research: dict[str, Any], *, force: bool = Fals
     cached = read_cache(normalized, "ai_v2_score", allow_stale=False)
     if cached is not None and not force:
         data = cached.get("data") or {}
-        if data.get("signature") == signature:
+        if data.get("signature") == signature and valid_cached_v2_ai_score(data):
             return {**data, "cached": True, "as_of": cached.get("fetched_at_text")}
 
     if not config["configured"]:
@@ -7196,6 +7452,7 @@ def valuation_analysis_rows(valuation_card: dict[str, Any], valuation_review: di
     metric_aliases = {
         "PE": "PE TTM",
         "股息率": "股息率估算",
+        "股东现金回报": "股东现金回报率",
     }
     rows = []
     for component in valuation_card.get("valuation_components") or []:
@@ -7313,7 +7570,7 @@ def build_v2_score(
     cached = read_cache(normalized, "ai_v2_score", allow_stale=False)
     if cached is not None and not force:
         cached_data = cached.get("data") or {}
-        if cached_data.get("rubric_version") == V2_RUBRIC_VERSION:
+        if valid_cached_v2_ai_score(cached_data):
             ai_result = {**cached_data, "cached": True, "as_of": cached.get("fetched_at_text")}
     if generate_ai:
         ai_result = build_ai_v2_score(normalized, research, force=force)
@@ -7586,6 +7843,7 @@ def build_research(code: str, *, schedule_updates: bool = True) -> dict[str, Any
             "concepts",
             "reports",
             "dividends",
+            "buybacks",
             "holders",
             "lockup",
             "announcements",

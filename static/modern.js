@@ -16,7 +16,8 @@ const el = {
   conclusion: document.querySelector("#conclusion"),
   rubricVersion: document.querySelector("#rubric-version"),
   aiButton: document.querySelector("#ai-button"),
-  exportPdfButton: document.querySelector("#export-pdf-button"),
+  refreshAiButton: document.querySelector("#refresh-ai-button"),
+  exportImageButton: document.querySelector("#export-image-button"),
   printReportMeta: document.querySelector("#print-report-meta"),
   overviewAsOf: document.querySelector("#overview-as-of"),
   overviewNarrative: document.querySelector("#overview-narrative"),
@@ -598,8 +599,8 @@ function drawRadar(data) {
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
   const cssWidth = Math.max(320, rect.width);
-  const printing = document.body.classList.contains("printing-report");
-  const cssHeight = printing
+  const reportExporting = document.body.classList.contains("printing-report") || document.body.classList.contains("exporting-report-image");
+  const cssHeight = reportExporting
     ? Math.max(300, rect.height)
     : Math.min(430, Math.max(340, cssWidth * 0.68));
   canvas.width = Math.floor(cssWidth * dpr);
@@ -636,13 +637,13 @@ function drawRadar(data) {
       axisY: cy + Math.sin(angle) * radius,
       name: compact ? compactNames[item.id] || item.name : item.name,
       score: item.score,
-      color: printing ? printAccent : style.color,
+      color: reportExporting ? printAccent : style.color,
     };
   });
 
   ctx.clearRect(0, 0, width, height);
   ctx.lineWidth = 1;
-  ctx.strokeStyle = printing ? "#d7d9dc" : "#e1e3e8";
+  ctx.strokeStyle = reportExporting ? "#d7d9dc" : "#e1e3e8";
 
   for (let ring = 1; ring <= 5; ring += 1) {
     ctx.beginPath();
@@ -660,7 +661,7 @@ function drawRadar(data) {
     ctx.beginPath();
     ctx.moveTo(cx, cy);
     ctx.lineTo(point.axisX, point.axisY);
-    ctx.strokeStyle = printing ? "#e1e2e4" : "#e7e8ec";
+    ctx.strokeStyle = reportExporting ? "#e1e2e4" : "#e7e8ec";
     ctx.stroke();
   });
 
@@ -687,7 +688,7 @@ function drawRadar(data) {
     ctx.lineWidth = 2;
     ctx.stroke();
 
-    ctx.fillStyle = printing ? "#25272b" : "#30333a";
+    ctx.fillStyle = reportExporting ? "#25272b" : "#30333a";
     ctx.font = `${compact ? "600 11px" : "600 12px"} -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif`;
     ctx.textAlign = point.labelX < cx - 6 ? "right" : point.labelX > cx + 6 ? "left" : "center";
     ctx.fillText(point.name, point.labelX, point.labelY);
@@ -730,7 +731,8 @@ function render(data) {
   ]
     .filter(Boolean)
     .join(" · ");
-  el.exportPdfButton.disabled = false;
+  el.exportImageButton.disabled = false;
+  el.refreshAiButton.disabled = false;
 
   renderInvestmentOverview(data);
   renderDimensions(data);
@@ -760,6 +762,8 @@ function renderJobProgress(job) {
   el.jobProgressBar.style.width = `${progress}%`;
   el.jobDetail.textContent = job.detail || "";
   el.aiButton.disabled = active;
+  el.refreshAiButton.disabled = active;
+  el.refreshAiButton.textContent = active && job.force ? "正在更新重生成" : "↻ 更新并重生成";
   if (active) {
     el.aiButton.textContent = "完整评分生成中";
   } else if (status === "completed") {
@@ -815,6 +819,7 @@ async function pollV2Job(code) {
   } catch (error) {
     stopJobPolling();
     el.aiButton.disabled = false;
+    el.refreshAiButton.disabled = false;
     setStatus(error.message, "error");
   }
 }
@@ -828,10 +833,12 @@ async function resumeV2Job(code) {
   }
 }
 
-async function startV2Job(code) {
+async function startV2Job(code, { force = false } = {}) {
   stopJobPolling();
   el.aiButton.disabled = true;
-  const response = await fetch(`/api/v2-job/${encodeURIComponent(code)}`, { method: "POST" });
+  el.refreshAiButton.disabled = true;
+  const suffix = force ? "?force=true" : "";
+  const response = await fetch(`/api/v2-job/${encodeURIComponent(code)}${suffix}`, { method: "POST" });
   const job = await response.json();
   if (!response.ok) throw new Error(job.detail || "完整评分任务启动失败");
   renderJobProgress(job);
@@ -864,25 +871,120 @@ form.addEventListener("submit", (event) => {
 el.aiButton.addEventListener("click", () => {
   startV2Job(currentCode).catch((error) => {
     el.aiButton.disabled = false;
+    el.refreshAiButton.disabled = false;
     el.aiButton.textContent = "重试完整 AI 评分";
     setStatus(error.message, "error");
   });
 });
 
-el.exportPdfButton.addEventListener("click", () => {
+el.refreshAiButton.addEventListener("click", () => {
+  setStatus("正在更新基础数据并重新生成报告", "loading");
+  startV2Job(currentCode, { force: true }).catch((error) => {
+    el.aiButton.disabled = false;
+    el.refreshAiButton.disabled = false;
+    el.refreshAiButton.innerHTML = `<span aria-hidden="true">↻</span>更新并重生成`;
+    setStatus(error.message, "error");
+  });
+});
+
+function nextPaint() {
+  return new Promise((resolve) => {
+    window.requestAnimationFrame(() => window.requestAnimationFrame(resolve));
+  });
+}
+
+function safeFileName(value) {
+  return String(value || "")
+    .trim()
+    .replace(/[\\/:*?"<>|]/g, "_")
+    .replace(/\s+/g, "_")
+    .slice(0, 80) || "company";
+}
+
+function canvasToBlob(canvas) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error("长图生成失败，浏览器没有返回图片文件"));
+    }, "image/png");
+  });
+}
+
+function reportImageScale() {
+  const width = Math.max(1, resultBox.scrollWidth || resultBox.offsetWidth || 1200);
+  const height = Math.max(1, resultBox.scrollHeight || resultBox.offsetHeight || 1800);
+  const baseScale = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+  const maxSide = 28000;
+  const maxArea = 72000000;
+  const sideScale = maxSide / Math.max(width, height);
+  const areaScale = Math.sqrt(maxArea / (width * height));
+  return Math.max(0.65, Math.min(baseScale, sideScale, areaScale));
+}
+
+function downloadBlob(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+}
+
+async function exportReportImage() {
   if (!currentData || resultBox.hidden) return;
-  const originalTitle = document.title;
+  if (typeof window.html2canvas !== "function") {
+    throw new Error("长图组件没有加载成功，请刷新页面后重试");
+  }
+
   const companyName = currentData.quote?.name || currentData.company?.name || currentCode;
-  document.title = `${companyName}_${currentCode}_估值研究报告`;
-  document.body.classList.add("printing-report");
-  window.requestAnimationFrame(() => {
+  const originalText = el.exportImageButton.innerHTML;
+  const originalDisabled = el.exportImageButton.disabled;
+  const originalScrollY = window.scrollY;
+  el.exportImageButton.disabled = true;
+  el.exportImageButton.textContent = "正在生成长图";
+  setStatus("正在生成长图，请稍等", "loading");
+  document.body.classList.add("exporting-report-image");
+
+  try {
+    await document.fonts?.ready;
+    await nextPaint();
     drawRadar(currentData);
-    window.print();
-    window.setTimeout(() => {
-      document.body.classList.remove("printing-report");
-      document.title = originalTitle;
-      drawRadar(currentData);
-    }, 500);
+    await nextPaint();
+    const scale = reportImageScale();
+    const canvas = await window.html2canvas(resultBox, {
+      backgroundColor: "#eef0f3",
+      scale,
+      useCORS: true,
+      allowTaint: false,
+      logging: false,
+      removeContainer: true,
+      scrollX: 0,
+      scrollY: -window.scrollY,
+      windowWidth: Math.max(document.documentElement.scrollWidth, resultBox.scrollWidth),
+      windowHeight: Math.max(document.documentElement.scrollHeight, resultBox.scrollHeight + 160),
+    });
+    const blob = await canvasToBlob(canvas);
+    const fileName = `${safeFileName(companyName)}_${safeFileName(currentCode)}_估值研究长图.png`;
+    downloadBlob(blob, fileName);
+    setStatus("长图已生成", "success");
+  } finally {
+    document.body.classList.remove("exporting-report-image");
+    el.exportImageButton.disabled = originalDisabled;
+    el.exportImageButton.innerHTML = originalText;
+    window.scrollTo(0, originalScrollY);
+    if (currentData) drawRadar(currentData);
+  }
+}
+
+el.exportImageButton.addEventListener("click", () => {
+  exportReportImage().catch((error) => {
+    setStatus(error.message || "长图生成失败", "error");
+    el.exportImageButton.disabled = false;
+    el.exportImageButton.innerHTML = `<span aria-hidden="true">↓</span>导出长图`;
+    document.body.classList.remove("exporting-report-image");
+    if (currentData) drawRadar(currentData);
   });
 });
 

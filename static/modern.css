@@ -243,6 +243,7 @@ dd {
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -2065,6 +2066,73 @@ body {
 
 .app-footer {
   border-color: var(--line-strong);
+}
+
+body.exporting-report-image {
+  overflow-x: hidden;
+  background: #eef0f3;
+}
+
+body.exporting-report-image .workspace {
+  width: 1240px;
+  max-width: 1240px;
+  margin: 0 auto;
+  padding: 58px 64px 72px;
+  border-radius: 18px;
+  background: #eef0f3;
+  gap: 26px;
+}
+
+body.exporting-report-image .print-report-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 20px 24px;
+  background: var(--surface);
+}
+
+body.exporting-report-image .print-report-head div {
+  display: grid;
+  gap: 4px;
+}
+
+body.exporting-report-image .print-report-head span {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 740;
+  text-transform: uppercase;
+}
+
+body.exporting-report-image .print-report-head strong {
+  color: var(--ink);
+  font-size: 22px;
+  font-weight: 720;
+}
+
+body.exporting-report-image .print-report-head p {
+  max-width: 48%;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+  text-align: right;
+}
+
+body.exporting-report-image .report-index {
+  display: none;
+}
+
+body.exporting-report-image .company-overview,
+body.exporting-report-image .investment-overview,
+body.exporting-report-image .radar-panel,
+body.exporting-report-image .dimension-card,
+body.exporting-report-image .risk-panel {
+  box-shadow: none;
+}
+
+body.exporting-report-image .overview-grid {
+  grid-template-columns: 1fr;
 }
 
 @media (max-width: 1040px) {
