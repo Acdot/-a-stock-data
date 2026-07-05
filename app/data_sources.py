@@ -1704,6 +1704,24 @@ def shareholder_cash_return_summary(
     }
 
 
+def dividend_yield_from_history(dividends: list[dict[str, Any]], quote: dict[str, Any]) -> float | None:
+    if not dividends or not quote.get("price"):
+        return None
+    cutoff = date.today() - timedelta(days=370)
+    annual_dividend_per_share = 0.0
+    for dividend in dividends:
+        dividend_date = parse_ymd(dividend.get("date"))
+        bonus = to_float(dividend.get("bonus_rmb"))
+        if bonus is None:
+            continue
+        if dividend_date is None or dividend_date >= cutoff:
+            annual_dividend_per_share += bonus / 10
+    if annual_dividend_per_share == 0 and dividends:
+        latest_bonus = to_float((dividends or [{}])[0].get("bonus_rmb"))
+        annual_dividend_per_share = (latest_bonus or 0) / 10
+    return annual_dividend_per_share / float(quote["price"]) * 100 if annual_dividend_per_share else None
+
+
 def holder_num_change(code: str, page_size: int = 8) -> list[dict[str, Any]]:
     normalized = normalize_code(code)
     if is_hk_code(normalized):
@@ -4626,6 +4644,15 @@ def build_financial_scorecards(
     qualitative = build_qualitative_evidence(extended)
     pe_history = pe_history_summary(extended.get("pe_history") or [], quote.get("pe_ttm"))
     pe_history_percentile = pe_history.get("percentile")
+    dividend_yield = dividend_yield_from_history(extended.get("dividends") or [], quote)
+    shareholder_return = shareholder_cash_return_summary(
+        dividend_yield,
+        extended.get("buybacks") or [],
+        quote,
+    )
+    shareholder_cash_return_yield = shareholder_return.get("total_yield")
+    buyback_yield = shareholder_return.get("buyback_yield")
+    effective_buyback_amount = shareholder_return.get("effective_buyback_amount")
 
     resilience_available = sum(v is not None for v in [leverage, loan_deposit_ratio, reserve_loan_ratio, claims_premium_ratio])
     growth_available = sum(
@@ -4642,7 +4669,7 @@ def build_financial_scorecards(
         ]
     )
     quality_available = sum(v is not None for v in [roe_latest, fee_revenue_ratio, interest_revenue_ratio, investment_revenue_ratio])
-    valuation_available = sum(v is not None for v in [quote.get("pe_ttm"), quote.get("pb"), roe_latest])
+    valuation_available = sum(v is not None for v in [quote.get("pe_ttm"), quote.get("pb"), roe_latest, shareholder_cash_return_yield])
     risk_available = sum(v is not None for v in [credit_loss_revenue_ratio, leverage, quote.get("pe_ttm")])
 
     if subtype == "银行":
@@ -4797,6 +4824,7 @@ def build_financial_scorecards(
         ("PE历史分位", grade_pe_percentile(pe_history_percentile), 1.0),
         ("PB", grade_positive_lower(quote.get("pb"), 1.2, 2.0), 1.2),
         ("年报ROE", grade_higher(roe_latest, 8), 1.0),
+        ("股东现金回报率", grade_higher(shareholder_cash_return_yield, 3), 0.8),
     ]
     risk_checks = [
         ("信用减值/营收不高于 20%", None if credit_loss_revenue_ratio is None else credit_loss_revenue_ratio < 20),
@@ -4809,8 +4837,48 @@ def build_financial_scorecards(
         ("资产/权益", grade_lower(leverage, 12, 18), 1.0),
         (pe_risk_label, grade_positive_flag(quote.get("pe_ttm")), 0.8),
     ]
-    valuation_available = sum(passed is not None for _, passed in valuation_checks)
-    valuation_score = weighted_grade([(score, weight) for _, score, weight in valuation_grade_items])
+    valuation_item_scores = {label: score for label, score, _ in valuation_grade_items}
+    financial_current_match_score = weighted_grade_available(
+        [
+            (valuation_item_scores.get("PE TTM"), 0.30),
+            (valuation_item_scores.get("PB"), 0.45),
+            (valuation_item_scores.get("年报ROE"), 0.25),
+        ]
+    )
+    valuation_components = [
+        {
+            "id": "historical_position",
+            "name": "历史估值位置",
+            "weight": 0.30,
+            "score": valuation_item_scores.get("PE历史分位"),
+            "metric_names": ["PE历史分位"],
+        },
+        {
+            "id": "current_growth_match",
+            "name": "当前估值与增长匹配",
+            "weight": 0.30,
+            "score": financial_current_match_score,
+            "metric_names": ["PE TTM", "PB", "年报ROE"],
+        },
+        {
+            "id": "forward_valuation",
+            "name": "前瞻估值",
+            "weight": 0.25,
+            "score": None,
+            "metric_names": [],
+        },
+        {
+            "id": "shareholder_return",
+            "name": "股东现金回报",
+            "weight": 0.15,
+            "score": valuation_item_scores.get("股东现金回报率"),
+            "metric_names": ["股东现金回报率", "股息率估算", "有效回购收益率"],
+        },
+    ]
+    valuation_available = sum(component["score"] is not None for component in valuation_components)
+    valuation_score = weighted_grade_available(
+        [(component["score"], component["weight"]) for component in valuation_components]
+    )
     risk_score = weighted_grade([(score, weight) for _, score, weight in risk_grade_items])
     risk_alert = risk_alert_from_items(risk_grade_items)
     governance_card = governance_capital_card(
@@ -4880,22 +4948,31 @@ def build_financial_scorecards(
             "name": "金融估值安全垫",
             "method": "金融类估值分档评分",
             "score": valuation_score,
-            "confidence": confidence_from_data(valuation_available, len(valuation_checks)),
+            "confidence": confidence_from_data(valuation_available, len(valuation_components)),
             "metrics": {
                 "PE TTM": metric(quote.get("pe_ttm"), "倍", source=quote_label),
                 "PE历史分位": metric(pe_history_percentile, "%", source=pe_history.get("label", "")),
                 "PB": metric(quote.get("pb"), "倍", source=quote_label),
                 "年报ROE": metric(roe_latest, "%", source=latest_annual_income_label),
+                "股息率估算": metric(dividend_yield, "%", source="近12个月分红/现价"),
+                "有效回购收益率": metric(buyback_yield, "%", source=shareholder_return.get("source", "")),
+                "有效回购金额": metric(
+                    effective_buyback_amount / 100000000 if effective_buyback_amount is not None else None,
+                    currency_amount_unit(quote.get("currency")),
+                    source=shareholder_return.get("source", ""),
+                ),
+                "股东现金回报率": metric(shareholder_cash_return_yield, "%", source="股息率 + 有效回购收益率"),
                 "总市值": metric(
                     quote.get("market_cap_yi"),
                     currency_amount_unit(quote.get("currency")),
                     source=quote_label,
                 ),
             },
+            "valuation_components": valuation_components,
             "evidence": ["金融估值更重视 PB 与 ROE 配合，PE 仅作辅助。"] + grade_notes(
                 [(label, score) for label, score, _ in valuation_grade_items]
             ),
-            "review_required": quote.get("pb") is None or roe_latest is None,
+            "review_required": quote.get("pb") is None or roe_latest is None or shareholder_cash_return_yield is None,
         },
         governance_card,
         {
@@ -5044,21 +5121,7 @@ def build_scorecards(
     quote_label = quote.get("as_of") or "行情缓存"
     pe_history = pe_history_summary(extended.get("pe_history") or [], quote.get("pe_ttm"))
     pe_history_percentile = pe_history.get("percentile")
-    dividend_yield = None
-    if extended.get("dividends") and quote.get("price"):
-        cutoff = date.today() - timedelta(days=370)
-        annual_dividend_per_share = 0.0
-        for dividend in extended.get("dividends") or []:
-            dividend_date = parse_ymd(dividend.get("date"))
-            bonus = to_float(dividend.get("bonus_rmb"))
-            if bonus is None:
-                continue
-            if dividend_date is None or dividend_date >= cutoff:
-                annual_dividend_per_share += bonus / 10
-        if annual_dividend_per_share == 0 and extended.get("dividends"):
-            latest_bonus = to_float((extended.get("dividends") or [{}])[0].get("bonus_rmb"))
-            annual_dividend_per_share = (latest_bonus or 0) / 10
-        dividend_yield = annual_dividend_per_share / float(quote["price"]) * 100 if annual_dividend_per_share else None
+    dividend_yield = dividend_yield_from_history(extended.get("dividends") or [], quote)
 
     shareholder_return = shareholder_cash_return_summary(
         dividend_yield,
@@ -6749,7 +6812,7 @@ def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, An
     return result
 
 
-V2_RUBRIC_VERSION = "v2.6.3"
+V2_RUBRIC_VERSION = "v2.6.5"
 V2_DIMENSION_WEIGHTS = {
     "financial_resilience": 0.20,
     "moat_quality": 0.25,
@@ -6817,6 +6880,7 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
             "如果payload.document_summary.latest_periodic_reports大于0，必须把最新一期季报/半年报中的经营变化作为前瞻判断的重要依据。",
             "增长潜力历史拆解必须优先使用payload.growth_materials.table_snippets中的年报/研报表格片段，其次使用growth_materials.annual_topics和research_topics。",
             "增长潜力必须先识别核心产品/业务线；历史拆解优先使用年报披露的分产品/分行业收入、毛利率、毛利额/利润线索，缺失时明确写“材料未披露”，不得猜数。",
+            "如果公司是金融、保险、银行或券商，增长拆解不得强行使用普通企业毛利率/产品毛利额口径；应改用保费、NBV、新业务价值率、综合成本率COR、净利差、手续费收入、投资收益、AUM、承保利润、ROE、净利润等金融行业口径。",
             "增长潜力的未来判断只做未来1-3年的区间/方向判断，不输出确定性单点预测；必须写清依据、风险和置信度。",
             "分产品利润默认按毛利额或利润贡献线索理解；除非输入材料明确披露产品级净利润，否则不得声称已取得分产品净利润。",
             "治理与资本配置只评价管理层如何使用股东资金、保护股东利益、遵守治理规范并执行长期战略，不评价股票价格，也不把一般外部风险混入该分数。",
@@ -6867,8 +6931,8 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
                     {
                         "business": "产品或业务线名称",
                         "revenue_history": "过去几年营收表现；没有连续数据写材料未披露",
-                        "gross_margin_history": "过去几年毛利率表现；没有连续数据写材料未披露",
-                        "profit_history": "毛利额/利润贡献线索；没有披露写材料未披露",
+                        "gross_margin_history": "普通企业写毛利率表现；金融企业写NBV Margin/COR/净利差/投资收益质量等，不适用毛利率时不要写材料未披露",
+                        "profit_history": "普通企业写毛利额/利润贡献线索；金融企业写NBV、承保利润、投资收益或净利润贡献线索",
                         "share_or_scale": "收入占比/规模地位；没有披露写材料未披露",
                         "comment": "50字以内，说明历史增长质量",
                     }
@@ -6877,7 +6941,7 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
                     {
                         "business": "产品或业务线名称",
                         "revenue_outlook": "未来1-3年收入方向或区间判断",
-                        "margin_outlook": "未来1-3年毛利率方向判断",
+                        "margin_outlook": "普通企业写毛利率方向；金融企业写NBV Margin/COR/净利差/投资收益质量方向",
                         "basis": "来自年报/研报/公告的依据",
                         "risk": "主要不确定性",
                         "confidence": "高/中/低",
@@ -7399,12 +7463,62 @@ def moat_quality_rows(moat_card: dict[str, Any], moat_review: dict[str, Any]) ->
     return fallback_rows
 
 
+def is_financial_growth_card(growth_card: dict[str, Any]) -> bool:
+    text = f"{growth_card.get('name') or ''} {growth_card.get('method') or ''}"
+    return any(term in text for term in ("金融", "保险", "银行", "券商", "综合金融"))
+
+
+def is_missing_disclosure_text(value: Any) -> bool:
+    text = str(value or "").strip()
+    return not text or text in {"材料未披露", "未披露", "-"} or "材料未披露" in text
+
+
+def normalize_growth_history_row_for_financial(row: dict[str, Any]) -> dict[str, str]:
+    normalized = {
+        "business": str(row.get("business") or "-"),
+        "revenue_history": str(row.get("revenue_history") or "材料未披露"),
+        "gross_margin_history": str(row.get("gross_margin_history") or ""),
+        "profit_history": str(row.get("profit_history") or ""),
+        "share_or_scale": str(row.get("share_or_scale") or "材料未披露"),
+        "comment": str(row.get("comment") or ""),
+    }
+    if is_missing_disclosure_text(normalized["gross_margin_history"]):
+        normalized["gross_margin_history"] = "金融业务不适用毛利率，改看NBV Margin/COR/净利差等"
+    if is_missing_disclosure_text(normalized["profit_history"]):
+        normalized["profit_history"] = "需结合NBV、承保利润、投资收益或净利润贡献判断"
+    if is_missing_disclosure_text(normalized["revenue_history"]):
+        normalized["revenue_history"] = "需使用保费、净利息收入、手续费或AUM等金融规模口径"
+    return normalized
+
+
 def growth_historical_rows(growth_card: dict[str, Any], growth_review: dict[str, Any]) -> list[dict[str, str]]:
     rows = growth_review.get("historical_rows") if isinstance(growth_review, dict) else []
     if isinstance(rows, list) and rows:
-        return [row for row in rows if isinstance(row, dict)][:8]
+        clean_rows = [row for row in rows if isinstance(row, dict)][:8]
+        if is_financial_growth_card(growth_card):
+            return [normalize_growth_history_row_for_financial(row) for row in clean_rows]
+        return clean_rows
 
     metrics = growth_card.get("metrics") or {}
+    if is_financial_growth_card(growth_card):
+        return [
+            {
+                "business": "公司整体",
+                "revenue_history": metric_display_text(metrics.get("十年营收CAGR")),
+                "gross_margin_history": "金融业务不适用毛利率，改看NBV Margin/COR/净利差等",
+                "profit_history": metric_display_text(metrics.get("十年净利润CAGR")),
+                "share_or_scale": "公司层面",
+                "comment": "生成 AI 评分后，将优先拆解保费、NBV、承保利润、投资收益等金融增长口径。",
+            },
+            {
+                "business": "近三年趋势",
+                "revenue_history": metric_display_text(metrics.get("近三年营收CAGR")),
+                "gross_margin_history": "关注价值率、综合成本率、净利差和投资收益波动",
+                "profit_history": metric_display_text(metrics.get("近三年净利润CAGR")),
+                "share_or_scale": "公司层面",
+                "comment": "当前为金融规则指标兜底，不等同于普通产品毛利率拆解。",
+            },
+        ]
     return [
         {
             "business": "公司整体",
@@ -7425,10 +7539,21 @@ def growth_historical_rows(growth_card: dict[str, Any], growth_review: dict[str,
     ]
 
 
-def growth_forecast_rows(growth_review: dict[str, Any]) -> list[dict[str, str]]:
+def growth_forecast_rows(growth_review: dict[str, Any], growth_card: dict[str, Any] | None = None) -> list[dict[str, str]]:
     rows = growth_review.get("forecast_rows") if isinstance(growth_review, dict) else []
     if isinstance(rows, list) and rows:
         return [row for row in rows if isinstance(row, dict)][:8]
+    if growth_card and is_financial_growth_card(growth_card):
+        return [
+            {
+                "business": "待生成",
+                "revenue_outlook": "生成 AI 评分后显示保费、净利息收入、手续费或AUM等规模判断",
+                "margin_outlook": "生成 AI 评分后显示NBV Margin、COR、净利差或投资收益质量判断",
+                "basis": "优先使用年报、最新季报、研报和监管/经营数据",
+                "risk": "材料不足时会明确标注",
+                "confidence": "-",
+            }
+        ]
     return [
         {
             "business": "待生成",
@@ -7468,8 +7593,9 @@ def valuation_analysis_rows(valuation_card: dict[str, Any], valuation_review: di
             if display != "-":
                 metric_texts.append(f"{display_name} {display}")
         status = str(ai_item.get("status") or "").strip()
+        status = "；".join(metric_texts) if metric_texts else status
         if not status:
-            status = "；".join(metric_texts) if metric_texts else "材料不足，暂不参与规则分"
+            status = "材料不足，暂不参与规则分"
         rows.append(
             {
                 "dimension": name,
@@ -7650,8 +7776,9 @@ def build_v2_score(
                 or ""
             )
         if item.get("id") == "growth_potential":
+            item["is_financial_growth"] = is_financial_growth_card(growth_card)
             item["historical_rows"] = growth_historical_rows(growth_card, growth_ai_review)
-            item["forecast_rows"] = growth_forecast_rows(growth_ai_review)
+            item["forecast_rows"] = growth_forecast_rows(growth_ai_review, growth_card)
             item["ai_summary"] = (
                 growth_ai_review.get("summary")
                 or item.get("ai_reason")

@@ -1215,7 +1215,7 @@ button:disabled {
 
   .quote-summary {
     grid-column: 1 / -1;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     border-top: 1px solid #303239;
     padding-top: 12px;
     padding-bottom: 12px;
@@ -2403,7 +2403,7 @@ body.exporting-report-image .overview-grid {
     display: grid;
     width: 128mm;
     margin-top: 12mm;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     border-top: 0.6pt solid #d8dbdd;
     border-bottom: 0.6pt solid #d8dbdd;
   }

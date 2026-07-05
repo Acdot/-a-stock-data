@@ -10,6 +10,7 @@ const el = {
   companyMeta: document.querySelector("#company-meta"),
   companyTypeChip: document.querySelector("#company-type-chip"),
   dataFreshness: document.querySelector("#data-freshness"),
+  marketCap: document.querySelector("#market-cap"),
   stockPrice: document.querySelector("#stock-price"),
   stockChange: document.querySelector("#stock-change"),
   totalScore: document.querySelector("#total-score"),
@@ -87,6 +88,20 @@ function n(value, digits = 1) {
 function pct(value) {
   if (value === null || value === undefined || Number.isNaN(Number(value))) return "-";
   return `${n(value, 2)}%`;
+}
+
+function currencyYiUnit(currency) {
+  const text = String(currency || "").toUpperCase();
+  if (text.includes("HKD") || text.includes("港")) return "亿港元";
+  if (text.includes("USD") || text.includes("美")) return "亿美元";
+  return "亿元";
+}
+
+function marketCapText(quote) {
+  const value = Number(quote?.market_cap_yi);
+  if (!Number.isFinite(value) || value <= 0) return "-";
+  const digits = value >= 1000 ? 0 : value >= 100 ? 1 : 2;
+  return `${n(value, digits)}${currencyYiUnit(quote?.currency)}`;
 }
 
 function shortDate(value) {
@@ -308,6 +323,15 @@ function renderMoatQuality(item) {
 }
 
 function renderGrowthPotential(item) {
+  const financialGrowth =
+    item.is_financial_growth ||
+    /金融|保险|银行|券商|综合金融/u.test(`${item.name || ""} ${item.method || ""}`);
+  const historyHeaders = financialGrowth
+    ? ["业务线", "规模/收入指标", "价值率/成本率", "利润/价值线索", "规模/地位", "AI点评"]
+    : ["产品/业务", "营收表现", "毛利率表现", "毛利/利润线索", "占比/规模", "AI点评"];
+  const forecastHeaders = financialGrowth
+    ? ["业务线", "规模增长判断", "盈利质量判断", "依据", "风险", "置信度"]
+    : ["产品/业务", "收入判断", "毛利率判断", "依据", "风险", "置信度"];
   const historicalRows = (item.historical_rows || [])
     .map(
       (row) => `
@@ -358,12 +382,7 @@ function renderGrowthPotential(item) {
           <table class="resilience-table growth-table">
             <thead>
               <tr>
-                <th>产品/业务</th>
-                <th>营收表现</th>
-                <th>毛利率表现</th>
-                <th>毛利/利润线索</th>
-                <th>占比/规模</th>
-                <th>AI点评</th>
+                ${historyHeaders.map((label) => `<th>${escapeHtml(label)}</th>`).join("")}
               </tr>
             </thead>
             <tbody>${historicalRows}</tbody>
@@ -378,12 +397,7 @@ function renderGrowthPotential(item) {
           <table class="resilience-table growth-table">
             <thead>
               <tr>
-                <th>产品/业务</th>
-                <th>收入判断</th>
-                <th>毛利率判断</th>
-                <th>依据</th>
-                <th>风险</th>
-                <th>置信度</th>
+                ${forecastHeaders.map((label) => `<th>${escapeHtml(label)}</th>`).join("")}
               </tr>
             </thead>
             <tbody>${forecastRows}</tbody>
@@ -717,6 +731,7 @@ function render(data) {
     dates.latest_announcement ? `公告 ${shortDate(dates.latest_announcement)}` : "",
   ].filter(Boolean);
   el.dataFreshness.textContent = freshness.join("  ·  ");
+  el.marketCap.textContent = marketCapText(quote);
   el.stockPrice.textContent = `${quote.currency === "HKD" ? "HK$ " : ""}${n(quote.price, 2)}`;
   el.stockChange.textContent = `${n(quote.change_amount, 2)} / ${pct(quote.change_percent)}`;
   el.stockChange.className = change >= 0 ? "up" : "down";
@@ -726,6 +741,7 @@ function render(data) {
   el.rubricVersion.textContent = data.rubric_version || "-";
   el.printReportMeta.textContent = [
     `${quote.name || company.name || "-"}（${quote.code || data.code || "-"}）`,
+    quote.market_cap_yi ? `总市值 ${marketCapText(quote)}` : "",
     dates.income_statement ? `财报日期 ${shortDate(dates.income_statement)}` : "",
     `评分版本 ${data.rubric_version || "-"}`,
   ]
