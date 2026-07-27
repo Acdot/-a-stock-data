@@ -25,6 +25,241 @@
   --shadow-float: 0 16px 50px rgba(23, 24, 28, 0.1);
 }
 
+/* Business model and reverse-validation research layers */
+.business-model-panel {
+  display: grid;
+  gap: 20px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 26px;
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+  scroll-margin-top: 92px;
+}
+
+.non-scoring-label {
+  flex: 0 0 auto;
+  border: 1px solid var(--line-strong);
+  border-radius: 5px;
+  padding: 5px 8px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.business-model-summary {
+  max-width: 1080px;
+  color: var(--ink);
+  font-size: 17px;
+  font-weight: 560;
+  line-height: 1.75;
+}
+
+.business-model-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+}
+
+.business-model-item {
+  display: grid;
+  min-height: 150px;
+  align-content: start;
+  gap: 10px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 18px;
+}
+
+.business-model-item > span,
+.bear-case > span,
+.risk-review-grid article > span {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 750;
+}
+
+.business-model-item > strong {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 1.55;
+}
+
+.business-model-item > p {
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+.business-model-item.empty {
+  grid-column: 1 / -1;
+  min-height: 110px;
+}
+
+.capital-quality-block {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+}
+
+.capital-quality-summary {
+  border-left: 2px solid var(--orange);
+  padding-left: 12px;
+  color: var(--ink-soft);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.risk-content {
+  display: grid;
+  gap: 16px;
+  border: 0;
+  background: transparent;
+}
+
+.bear-case {
+  display: grid;
+  gap: 10px;
+  border-left: 3px solid var(--red);
+  padding: 16px 18px;
+  background: #fcf7f6;
+}
+
+.bear-case > span {
+  color: var(--red);
+}
+
+.bear-case > p {
+  color: var(--ink);
+  font-size: 15px;
+  font-weight: 570;
+  line-height: 1.7;
+}
+
+.failure-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--line);
+}
+
+.failure-table {
+  width: 100%;
+  min-width: 720px;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.failure-table th,
+.failure-table td {
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 13px 15px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.failure-table th:last-child,
+.failure-table td:last-child {
+  border-right: 0;
+}
+
+.failure-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.failure-table th {
+  background: var(--surface-soft);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.failure-table td {
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.failure-table th:first-child,
+.failure-table td:first-child {
+  width: 22%;
+}
+
+.risk-review-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+}
+
+.risk-review-grid article {
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 17px 19px;
+}
+
+.risk-review-grid ul {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding-left: 18px;
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+@media (max-width: 760px) {
+  .business-model-panel {
+    padding: 20px;
+  }
+
+  .business-model-grid,
+  .risk-review-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media print {
+  .business-model-panel {
+    padding: 0;
+    break-before: page;
+    border: 0;
+    box-shadow: none;
+  }
+
+  .business-model-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-color: #cfd3d5;
+  }
+
+  .business-model-item {
+    min-height: 28mm;
+    break-inside: avoid;
+    border-color: #d8dbdd;
+    padding: 3.5mm 4mm;
+  }
+
+  .business-model-summary,
+  .bear-case > p {
+    font-family: "Noto Serif SC", "STSong", SimSun, serif;
+    font-size: 8.4pt;
+  }
+
+  .risk-content {
+    display: grid;
+    gap: 4mm;
+  }
+
+  .failure-table {
+    min-width: 0;
+  }
+
+  .failure-table th,
+  .failure-table td {
+    padding: 2.2mm 2.6mm;
+    font-size: 7.2pt;
+  }
+}
+
 * {
   box-sizing: border-box;
 }
@@ -2083,6 +2318,113 @@ body.exporting-report-image .workspace {
   gap: 26px;
 }
 
+.export-source-masthead {
+  display: none;
+}
+
+.export-source-footer {
+  display: none;
+}
+
+body.exporting-report-image .export-source-masthead {
+  display: flex;
+  min-height: 142px;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 48px;
+  overflow: hidden;
+  position: relative;
+  border: 1px solid #252b33;
+  border-radius: 8px;
+  padding: 28px 32px 30px;
+  background: #15191f;
+  color: #f7f8fa;
+}
+
+body.exporting-report-image .export-source-masthead::before {
+  content: "";
+  width: 72px;
+  height: 3px;
+  position: absolute;
+  top: 0;
+  left: 32px;
+  background: #b9c3cc;
+}
+
+body.exporting-report-image .export-source-title,
+body.exporting-report-image .export-source-provider {
+  display: grid;
+}
+
+body.exporting-report-image .export-source-title {
+  gap: 9px;
+}
+
+body.exporting-report-image .export-source-title span {
+  color: #9ba5b0;
+  font-size: 10px;
+  font-weight: 720;
+  text-transform: uppercase;
+}
+
+body.exporting-report-image .export-source-title strong {
+  font-size: 29px;
+  font-weight: 680;
+}
+
+body.exporting-report-image .export-source-provider {
+  justify-items: end;
+  gap: 8px;
+  text-align: right;
+}
+
+body.exporting-report-image .export-source-provider strong {
+  font-size: 21px;
+  font-weight: 680;
+}
+
+body.exporting-report-image .export-source-provider span {
+  color: #aeb7c0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+body.exporting-report-image .export-source-footer {
+  display: flex;
+  min-height: 88px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 40px;
+  border: 1px solid #252b33;
+  border-radius: 8px;
+  padding: 20px 28px;
+  background: #15191f;
+  color: #f7f8fa;
+}
+
+body.exporting-report-image .export-source-footer div {
+  display: grid;
+  gap: 5px;
+}
+
+body.exporting-report-image .export-source-footer div span {
+  color: #9ba5b0;
+  font-size: 9px;
+  font-weight: 720;
+  text-transform: uppercase;
+}
+
+body.exporting-report-image .export-source-footer strong {
+  font-size: 17px;
+  font-weight: 680;
+}
+
+body.exporting-report-image .export-source-footer > span {
+  color: #b8c0c8;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
 body.exporting-report-image .print-report-head {
   display: flex;
   align-items: flex-end;
@@ -2785,6 +3127,159 @@ body.exporting-report-image .overview-grid {
     border-top: 0.6pt solid #d8dbdd;
     padding: 3mm 0 0;
     color: #777c81;
+    font-size: 6.8pt;
+  }
+}
+
+/* Keep the structured reverse-validation layout after legacy risk styles. */
+.risk-panel .risk-content {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  border: 0;
+  background: transparent;
+}
+
+@media print {
+  .risk-panel .risk-content {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 4mm;
+    border: 0;
+  }
+
+  .risk-review-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.scenario-valuation-panel {
+  display: grid;
+  gap: 18px;
+  margin-top: 10px;
+  border-top: 1px solid var(--line-strong);
+  padding: 30px 0 10px;
+  scroll-margin-top: 92px;
+}
+
+.scenario-valuation-note {
+  max-width: 980px;
+  color: var(--ink-soft);
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.scenario-valuation-summary {
+  display: flex;
+  width: fit-content;
+  align-items: baseline;
+  gap: 14px;
+  border-left: 3px solid var(--teal);
+  padding: 8px 14px;
+  background: var(--surface-soft);
+}
+
+.scenario-valuation-summary span {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.scenario-valuation-summary strong {
+  color: var(--ink);
+  font-size: 22px;
+  font-variant-numeric: tabular-nums;
+}
+
+.scenario-valuation-table-wrap {
+  margin-top: 14px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+}
+
+.scenario-valuation-table {
+  width: 100%;
+  min-width: 1080px;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.scenario-valuation-table th,
+.scenario-valuation-table td {
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  padding: 14px 15px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.scenario-valuation-table th:last-child,
+.scenario-valuation-table td:last-child {
+  border-right: 0;
+}
+
+.scenario-valuation-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.scenario-valuation-table th {
+  background: var(--surface-soft);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 720;
+}
+
+.scenario-valuation-table td {
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.scenario-valuation-table td:first-child {
+  width: 18%;
+}
+
+.scenario-valuation-table th:nth-child(2),
+.scenario-valuation-table td:nth-child(2) {
+  width: 8%;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.scenario-valuation-table td:nth-child(2) strong {
+  color: var(--ink);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.scenario-valuation-table td:nth-child(5) strong {
+  color: var(--teal);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.scenario-valuation-table td small {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.55;
+}
+
+@media print {
+  .scenario-valuation-panel {
+    break-before: page;
+    margin-top: 0;
+    padding-top: 0;
+  }
+
+  .scenario-valuation-table {
+    min-width: 0;
+  }
+
+  .scenario-valuation-table th,
+  .scenario-valuation-table td {
+    padding: 2.1mm 2.3mm;
     font-size: 6.8pt;
   }
 }

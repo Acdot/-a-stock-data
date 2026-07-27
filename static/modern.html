@@ -6,7 +6,7 @@
     <meta name="color-scheme" content="light" />
     <meta name="description" content="基于财务数据、企业原文材料与 AI 证据分析的公司估值研究平台。" />
     <title>公司估值研究台</title>
-    <link rel="stylesheet" href="/static/modern.css?v=20260627-market-cap-1" />
+    <link rel="stylesheet" href="/static/modern.css?v=20260725-export-source-3" />
   </head>
   <body>
     <a class="skip-link" href="#main-content">跳到主要内容</a>
@@ -94,6 +94,16 @@
       </section>
 
       <section id="result" class="workspace" hidden>
+        <div class="export-source-masthead" aria-hidden="true">
+          <div class="export-source-title">
+            <span>Financial Data Infrastructure</span>
+            <strong>财务数据来源</strong>
+          </div>
+          <div class="export-source-provider">
+            <strong>同花顺金融数据 API</strong>
+            <span>https://fuyao.aicubes.cn</span>
+          </div>
+        </div>
         <div class="print-report-head" aria-hidden="true">
           <div>
             <span>Equity Intelligence</span>
@@ -168,15 +178,29 @@
           </div>
         </section>
 
+        <section id="business-model" class="business-model-panel" aria-labelledby="business-model-title">
+          <div class="section-head">
+            <div>
+              <span class="section-kicker">Business Model</span>
+              <h3 id="business-model-title">商业模式与赚钱逻辑</h3>
+            </div>
+            <span class="non-scoring-label">研究基础</span>
+          </div>
+          <p id="business-model-summary" class="business-model-summary"></p>
+          <div id="business-model-grid" class="business-model-grid"></div>
+        </section>
+
         <nav class="report-index" aria-label="报告目录">
           <span>报告目录</span>
           <a href="#report-overview">总览</a>
+          <a href="#business-model">商业模式</a>
           <a href="#dimension-financial-resilience"><i class="index-dot financial-dot"></i>财务抗压</a>
           <a href="#dimension-moat-quality"><i class="index-dot moat-dot"></i>护城河</a>
           <a href="#dimension-growth-potential"><i class="index-dot growth-dot"></i>增长潜力</a>
           <a href="#dimension-valuation-safety"><i class="index-dot valuation-dot"></i>估值安全</a>
           <a href="#dimension-governance-capital"><i class="index-dot governance-dot"></i>治理配置</a>
-          <a href="#risk-review">风险复核</a>
+          <a href="#risk-review">反向验证</a>
+          <a href="#scenario-valuation">情景估值</a>
         </nav>
 
         <section class="overview-grid">
@@ -204,12 +228,32 @@
         <section id="risk-review" class="risk-panel">
           <div class="section-head">
             <div>
-              <span class="section-kicker risk-kicker">Risk Review</span>
-              <h3>重点风险与复核事项</h3>
+              <span class="section-kicker risk-kicker">Reverse Validation</span>
+              <h3>看空逻辑与投资失败条件</h3>
             </div>
+            <span class="non-scoring-label">不计入总分</span>
           </div>
           <div id="risk-content" class="risk-content"></div>
         </section>
+
+        <section id="scenario-valuation" class="scenario-valuation-panel">
+          <div class="section-head">
+            <div>
+              <span class="section-kicker">Scenario Valuation</span>
+              <h3>情景分析下的估值</h3>
+            </div>
+            <span id="scenario-valuation-horizon" class="non-scoring-label"></span>
+          </div>
+          <p id="scenario-valuation-note" class="scenario-valuation-note"></p>
+          <div id="scenario-valuation-content"></div>
+        </section>
+        <div class="export-source-footer" aria-hidden="true">
+          <div>
+            <span>Financial Data Source</span>
+            <strong>同花顺金融数据 API</strong>
+          </div>
+          <span>https://fuyao.aicubes.cn</span>
+        </div>
       </section>
     </main>
 
@@ -219,6 +263,6 @@
     </footer>
 
     <script src="/static/html2canvas.min.js?v=1.4.1"></script>
-    <script src="/static/modern.js?v=20260627-market-cap-1"></script>
+    <script src="/static/modern.js?v=20260725-export-source-3"></script>
   </body>
 </html>

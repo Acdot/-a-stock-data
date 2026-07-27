@@ -35,6 +35,10 @@ CACHE_TTL_SECONDS = {
     "income_statement": 86400,
     "balance_sheet": 86400,
     "cash_flow": 86400,
+    "quarterly_income_statement": 21600,
+    "quarterly_balance_sheet": 21600,
+    "quarterly_cash_flow": 21600,
+    "financial_indicators": 21600,
     "company": 86400,
     "concepts": 86400,
     "reports": 21600,
@@ -58,6 +62,10 @@ CACHE_LABELS = {
     "income_statement": "利润表",
     "balance_sheet": "资产负债表",
     "cash_flow": "现金流量表",
+    "quarterly_income_statement": "最新季度利润表",
+    "quarterly_balance_sheet": "最新季度资产负债表",
+    "quarterly_cash_flow": "最新季度现金流量表",
+    "financial_indicators": "扶摇财务指标",
     "company": "公司资料",
     "concepts": "概念板块",
     "reports": "研报",
@@ -113,9 +121,15 @@ V2_JOB_LOCK = threading.Lock()
 V2_JOB_STARTED = False
 CACHE_VERSION = 3
 CACHE_ITEM_VERSIONS = {
-    "income_statement": 8,
-    "balance_sheet": 8,
-    "cash_flow": 8,
+    "quote": 6,
+    "income_statement": 9,
+    "balance_sheet": 9,
+    "cash_flow": 9,
+    "quarterly_income_statement": 1,
+    "quarterly_balance_sheet": 1,
+    "quarterly_cash_flow": 1,
+    "financial_indicators": 1,
+    "dividends": 4,
     "ai_explanation": 1,
     "document_texts": 9,
     "ai_evidence_review": 5,
@@ -133,14 +147,24 @@ def cache_version_for(name: str) -> int:
     return CACHE_ITEM_VERSIONS.get(name, CACHE_VERSION)
 
 
+def is_bj_code_value(code: str) -> bool:
+    normalized = normalize_code(code)
+    return normalized.startswith(("920", "8", "4"))
+
+
+def is_sh_code_value(code: str) -> bool:
+    normalized = normalize_code(code)
+    return normalized.startswith("6") or (normalized.startswith("9") and not is_bj_code_value(normalized))
+
+
 def market_prefix(code: str) -> str:
     normalized = normalize_code(code)
     if normalized.startswith("HK"):
         return "hk"
-    if normalized.startswith(("6", "9")):
-        return "sh"
-    if normalized.startswith(("8", "4")):
+    if is_bj_code_value(normalized):
         return "bj"
+    if is_sh_code_value(normalized):
+        return "sh"
     return "sz"
 
 
@@ -148,7 +172,7 @@ def market_id(code: str) -> int:
     normalized = normalize_code(code)
     if normalized.startswith("HK"):
         return 116
-    return 1 if normalized.startswith(("6", "9")) else 0
+    return 1 if is_sh_code_value(normalized) else 0
 
 
 def normalize_code(code: str) -> str:
@@ -184,7 +208,7 @@ def eastmoney_secucode(code: str) -> str:
     normalized = normalize_code(code)
     if normalized.startswith("HK"):
         return f"{normalized[2:]}.HK"
-    suffix = "SH" if normalized.startswith(("6", "9")) else "BJ" if normalized.startswith(("8", "4")) else "SZ"
+    suffix = "BJ" if is_bj_code_value(normalized) else "SH" if is_sh_code_value(normalized) else "SZ"
     return f"{normalized}.{suffix}"
 
 
@@ -369,8 +393,8 @@ def cache_result(code: str, name: str) -> dict[str, Any]:
 def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
     normalized = normalize_code(code)
     announcement_limit = 80 if is_hk_code(normalized) else 20
-    return [
-        ("quote", lambda: tencent_quote(normalized)),
+    jobs = [
+        ("quote", lambda: quote_with_fuyao(normalized)),
         ("pe_history", lambda: eastmoney_pe_history(normalized, 3000)),
         ("income_statement", lambda: financial_report_with_fallback(normalized, "income_statement", "lrb")),
         ("balance_sheet", lambda: financial_report_with_fallback(normalized, "balance_sheet", "fzb")),
@@ -378,7 +402,7 @@ def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
         ("company", lambda: eastmoney_stock_info(normalized)),
         ("concepts", lambda: eastmoney_concept_blocks(normalized)),
         ("reports", lambda: eastmoney_reports(normalized, 12)),
-        ("dividends", lambda: dividend_history(normalized, 8)),
+        ("dividends", lambda: dividend_history_with_fuyao(normalized, 8)),
         ("buybacks", lambda: buyback_history(normalized, 12)),
         ("holders", lambda: holder_num_change(normalized, 8)),
         ("lockup", lambda: lockup_expiry(normalized, 120)),
@@ -387,6 +411,23 @@ def source_jobs(code: str) -> list[tuple[str, Callable[[], Any]]]:
         ("margin", lambda: margin_trading(normalized, 20)),
         ("block_trades", lambda: block_trades(normalized, 20)),
     ]
+    if not is_hk_code(normalized):
+        jobs[5:5] = [
+            (
+                "quarterly_income_statement",
+                lambda: fuyao_financial_report(normalized, "income_statement", 4, period="quarterly"),
+            ),
+            (
+                "quarterly_balance_sheet",
+                lambda: fuyao_financial_report(normalized, "balance_sheet", 4, period="quarterly"),
+            ),
+            (
+                "quarterly_cash_flow",
+                lambda: fuyao_financial_report(normalized, "cash_flow", 4, period="quarterly"),
+            ),
+            ("financial_indicators", lambda: fuyao_financial_indicators(normalized)),
+        ]
+    return jobs
 
 
 def refresh_code_data(code: str, *, force: bool = False) -> list[dict[str, Any]]:
@@ -407,6 +448,32 @@ def refresh_code_data(code: str, *, force: bool = False) -> list[dict[str, Any]]
             results[index] = retry
 
     quote_result = next((item for item in results if item["name"] == "quote" and item["ok"]), None)
+    if quote_result is None:
+        quote_index = next((index for index, item in enumerate(results) if item["name"] == "quote"), None)
+        pe_result = next((item for item in results if item["name"] == "pe_history" and item["ok"]), None)
+        company_result = next((item for item in results if item["name"] == "company" and item["ok"]), None)
+        if quote_index is not None and pe_result:
+            company_data = (company_result or {}).get("data") or {}
+            if not company_data.get("name"):
+                company_data = {**company_data, "name": infer_company_name_from_results(results)}
+            fallback_quote = quote_from_pe_history(
+                normalized,
+                pe_result.get("data") or [],
+                company_data,
+            )
+            if fallback_quote:
+                write_cache(normalized, "quote", fallback_quote)
+                results[quote_index] = {
+                    "name": "quote",
+                    "ok": True,
+                    "data": fallback_quote,
+                    "error": f"实时行情取数失败，使用PE历史最新收盘兜底：{results[quote_index].get('error')}",
+                    "cached": False,
+                    "cache_stale": False,
+                    "fallback": True,
+                    "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                }
+                quote_result = results[quote_index]
     for index, result in enumerate(results):
         if result["name"] == "company" and not result["ok"] and quote_result:
             quote_data = quote_result.get("data") or {}
@@ -567,6 +634,25 @@ def v2_job_status(code: str) -> dict[str, Any]:
                 progress=0,
                 detail="上次AI返回格式异常，已忽略旧缓存，请重新生成完整AI评分。",
                 result_ready=False,
+            )
+    if (
+        current.get("status") == "failed"
+        and "核心数据仍未取得" in str(current.get("error") or current.get("detail") or "")
+    ):
+        core_ready = all(
+            read_cache(normalized, name, allow_stale=True) is not None
+            for name in CORE_SOURCE_NAMES
+        )
+        if core_ready:
+            current = update_v2_job(
+                normalized,
+                status="interrupted",
+                stage="base_data_recovered",
+                stage_label="基础数据已恢复，可重新生成",
+                progress=0,
+                detail="行情和财务三表已经补齐，重新生成时会复用现有数据与原文缓存。",
+                result_ready=False,
+                error="",
             )
     if current.get("status") in ("queued", "running") and not running:
         current = update_v2_job(
@@ -828,6 +914,9 @@ def tencent_quote(code: str) -> dict[str, Any]:
         raise RuntimeError("腾讯行情字段不完整")
 
     hk_market = is_hk_code(normalized)
+    price = to_float(values[3])
+    if not values[1] or price is None:
+        return eastmoney_realtime_quote(normalized)
     return {
         "code": display_code(normalized),
         "canonical_code": normalized,
@@ -835,7 +924,7 @@ def tencent_quote(code: str) -> dict[str, Any]:
         "currency": values[75] if hk_market and len(values) > 75 and values[75] else ("HKD" if hk_market else "CNY"),
         "name": values[1],
         "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "price": to_float(values[3]),
+        "price": price,
         "last_close": to_float(values[4]),
         "open": to_float(values[5]),
         "change_amount": to_float(values[31]),
@@ -860,6 +949,8 @@ def eastmoney_realtime_quote(code: str) -> dict[str, Any]:
     normalized = normalize_code(code)
     digits = security_digits(normalized)
     hk_market = is_hk_code(normalized)
+    if is_bj_code_value(normalized):
+        return eastmoney_clist_quote(normalized)
     payload = eastmoney_json(
         "https://push2.eastmoney.com/api/qt/stock/get",
         {
@@ -870,6 +961,9 @@ def eastmoney_realtime_quote(code: str) -> dict[str, Any]:
         },
     )
     data = payload.get("data", {}) or {}
+    price = to_float(data.get("f43"))
+    if not data.get("f58") or price is None:
+        return eastmoney_clist_quote(normalized)
     return {
         "code": display_code(normalized),
         "canonical_code": normalized,
@@ -877,7 +971,7 @@ def eastmoney_realtime_quote(code: str) -> dict[str, Any]:
         "currency": "HKD" if hk_market else "CNY",
         "name": data.get("f58", ""),
         "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "price": to_float(data.get("f43")),
+        "price": price,
         "last_close": None,
         "open": to_float(data.get("f46")),
         "change_amount": to_float(data.get("f169")),
@@ -898,6 +992,259 @@ def eastmoney_realtime_quote(code: str) -> dict[str, Any]:
     }
 
 
+def eastmoney_clist_quote(code: str) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    digits = security_digits(normalized)
+    if is_hk_code(normalized):
+        raise RuntimeError("Eastmoney clist quote is only used for A-share fallback")
+    fs = "m:0+t:81+s:2048" if is_bj_code_value(normalized) else "m:1+t:2,m:1+t:23" if is_sh_code_value(normalized) else "m:0+t:6,m:0+t:80"
+    payload = eastmoney_json(
+        "http://80.push2.eastmoney.com/api/qt/clist/get",
+        {
+            "pn": "1",
+            "pz": "6000",
+            "po": "1",
+            "np": "1",
+            "ut": "bd1d9ddb04089700cf9c27f6f7426281",
+            "fltt": "2",
+            "invt": "2",
+            "fid": "f3",
+            "fs": fs,
+            "fields": "f2,f3,f4,f6,f7,f8,f9,f10,f12,f14,f15,f16,f17,f18,f20,f21,f23",
+        },
+        timeout=12,
+    )
+    diff = ((payload.get("data") or {}).get("diff") or [])
+    rows = diff.values() if isinstance(diff, dict) else diff
+    row = next((item for item in rows if str(item.get("f12") or "") == digits), None)
+    if not row:
+        raise RuntimeError("Eastmoney list quote returned no matching stock")
+    price = to_float(row.get("f2"))
+    if not row.get("f14") or price is None:
+        raise RuntimeError("Eastmoney list quote returned incomplete data")
+    return {
+        "code": display_code(normalized),
+        "canonical_code": normalized,
+        "market": market_prefix(normalized).upper(),
+        "currency": "CNY",
+        "name": row.get("f14", ""),
+        "as_of": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "price": price,
+        "last_close": to_float(row.get("f18")),
+        "open": to_float(row.get("f17")),
+        "change_amount": to_float(row.get("f4")),
+        "change_percent": to_float(row.get("f3")),
+        "high": to_float(row.get("f15")),
+        "low": to_float(row.get("f16")),
+        "amount_wan": safe_round((to_float(row.get("f6")) or 0) / 10000, 2),
+        "turnover_percent": to_float(row.get("f8")),
+        "pe_ttm": to_float(row.get("f9")),
+        "amplitude_percent": to_float(row.get("f7")),
+        "market_cap_yi": safe_round((to_float(row.get("f20")) or 0) / 100000000, 2),
+        "float_market_cap_yi": safe_round((to_float(row.get("f21")) or 0) / 100000000, 2),
+        "pb": to_float(row.get("f23")),
+        "limit_up": None,
+        "limit_down": None,
+        "volume_ratio": to_float(row.get("f10")),
+        "pe_static": to_float(row.get("f9")),
+    }
+
+
+def fuyao_ticker_search(code: str) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        raise ValueError("扶摇标的检索当前仅用于 A 股")
+    payload = fuyao_api_json(
+        "api/meta/tickers/search",
+        {"q": security_digits(normalized), "asset_type": "a-share", "limit": "10"},
+    )
+    items = (payload.get("data") or {}).get("item") or []
+    target = fuyao_thscode(normalized)
+    match = next(
+        (
+            item
+            for item in items
+            if isinstance(item, dict) and str(item.get("thscode") or "").upper() == target
+        ),
+        None,
+    )
+    if match is None:
+        raise RuntimeError("扶摇标的检索未返回匹配证券")
+    return {
+        "code": display_code(normalized),
+        "canonical_code": normalized,
+        "thscode": target,
+        "name": str(match.get("name") or ""),
+        "market": str(match.get("exchange") or market_prefix(normalized).upper()),
+        "currency": str(match.get("currency") or "CNY"),
+        "asset_type": str(match.get("asset_type") or "a-share"),
+        "_source": "fuyao",
+    }
+
+
+def fuyao_quote(code: str) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        raise ValueError("扶摇行情当前仅用于 A 股")
+    payload = fuyao_api_json(
+        "api/a-share/prices/snapshot",
+        {"thscodes": fuyao_thscode(normalized)},
+    )
+    data = payload.get("data") or {}
+    items = data.get("item") or []
+    row = next((item for item in items if isinstance(item, dict)), None)
+    price = to_float((row or {}).get("last_price"))
+    if row is None or price is None:
+        raise RuntimeError("扶摇行情未返回有效价格")
+    timestamp = to_float(data.get("timestamp"))
+    as_of = (
+        datetime.fromtimestamp(timestamp / 1000).strftime("%Y-%m-%d %H:%M:%S")
+        if timestamp
+        else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+    return {
+        "code": display_code(normalized),
+        "canonical_code": normalized,
+        "market": market_prefix(normalized).upper(),
+        "currency": "CNY",
+        "name": display_code(normalized),
+        "as_of": as_of,
+        "price": price,
+        "last_close": to_float(row.get("prev_price")),
+        "open": to_float(row.get("open_price")),
+        "change_amount": to_float(row.get("price_change")),
+        "change_percent": to_float(row.get("price_change_ratio_pct")),
+        "high": to_float(row.get("high_price")),
+        "low": to_float(row.get("low_price")),
+        "amount_wan": safe_round((to_float(row.get("turnover")) or 0) / 10000, 2),
+        "volume": to_float(row.get("volume")),
+        "turnover_percent": None,
+        "pe_ttm": None,
+        "amplitude_percent": None,
+        "market_cap_yi": None,
+        "float_market_cap_yi": None,
+        "pb": None,
+        "limit_up": None,
+        "limit_down": None,
+        "volume_ratio": None,
+        "pe_static": None,
+        "source": "fuyao",
+        "price_source": "fuyao",
+    }
+
+
+def quote_with_fuyao(code: str) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return tencent_quote(normalized)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fuyao_future = pool.submit(safe_call, "fuyao_quote", lambda: fuyao_quote(normalized))
+        legacy_future = pool.submit(safe_call, "legacy_quote", lambda: tencent_quote(normalized))
+        fuyao_result = fuyao_future.result()
+        legacy_result = legacy_future.result()
+
+    if not fuyao_result["ok"] and not legacy_result["ok"]:
+        raise RuntimeError(
+            f"扶摇行情失败：{fuyao_result['error']}；原行情失败：{legacy_result['error']}"
+        )
+    if not fuyao_result["ok"]:
+        return {**legacy_result["data"], "price_source": "legacy"}
+    if not legacy_result["ok"]:
+        quote = dict(fuyao_result["data"])
+        try:
+            meta = fuyao_ticker_search(normalized)
+            quote["name"] = meta.get("name") or quote["name"]
+            quote["market"] = meta.get("market") or quote["market"]
+        except Exception:
+            pass
+        quote["valuation_source"] = "unavailable"
+        return quote
+
+    fuyao_data = fuyao_result["data"]
+    legacy_data = legacy_result["data"]
+    price_fields = {
+        "as_of",
+        "price",
+        "last_close",
+        "open",
+        "change_amount",
+        "change_percent",
+        "high",
+        "low",
+        "amount_wan",
+        "volume",
+        "price_source",
+    }
+    merged = dict(legacy_data)
+    merged.update({key: fuyao_data.get(key) for key in price_fields})
+    merged["source"] = "fuyao+legacy"
+    merged["valuation_source"] = "legacy"
+    return merged
+
+
+def infer_company_name_from_results(results: list[dict[str, Any]]) -> str:
+    texts: list[str] = []
+    for item in results:
+        if item.get("name") not in {"announcements", "reports", "news"}:
+            continue
+        for row in (item.get("data") or [])[:20]:
+            if not isinstance(row, dict):
+                continue
+            texts.append(" ".join(str(row.get(key) or "") for key in ("title", "content")))
+    joined = "\n".join(texts)
+    patterns = [
+        r"关于([\u4e00-\u9fa5（）()]{2,40}?股份有限公司)",
+        r"([\u4e00-\u9fa5（）()]{2,40}?股份有限公司)",
+    ]
+    for pattern in patterns:
+        for match in re.findall(pattern, joined):
+            candidate = str(match).strip("：:，,。；; ")
+            if candidate and not any(token in candidate for token in ("律师事务所", "证券", "交易所")):
+                return candidate
+    return ""
+
+
+def quote_from_pe_history(
+    code: str,
+    pe_history: list[dict[str, Any]],
+    company: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    normalized = normalize_code(code)
+    latest = next((row for row in pe_history if to_float(row.get("close")) is not None), None)
+    if not latest:
+        return None
+    company = company or {}
+    latest_date = str(latest.get("date") or "")
+    return {
+        "code": display_code(normalized),
+        "canonical_code": normalized,
+        "market": "HK" if is_hk_code(normalized) else market_prefix(normalized).upper(),
+        "currency": "HKD" if is_hk_code(normalized) else "CNY",
+        "name": company.get("name") or display_code(normalized),
+        "as_of": f"{latest_date} 收盘" if latest_date else datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "price": to_float(latest.get("close")),
+        "last_close": None,
+        "open": None,
+        "change_amount": None,
+        "change_percent": None,
+        "high": None,
+        "low": None,
+        "amount_wan": None,
+        "turnover_percent": None,
+        "pe_ttm": to_float(latest.get("pe_ttm")),
+        "amplitude_percent": None,
+        "market_cap_yi": to_float(latest.get("market_cap_yi")),
+        "float_market_cap_yi": None,
+        "pb": to_float(latest.get("pb")),
+        "limit_up": None,
+        "limit_down": None,
+        "volume_ratio": None,
+        "pe_static": to_float(latest.get("pe_lar")) or to_float(latest.get("pe_ttm")),
+        "source": "PE历史最新收盘兜底",
+    }
+
+
 def fuyao_api_key() -> str:
     return os.getenv("FUYAO_API_KEY") or os.getenv("AI_CUBES_API_KEY") or ""
 
@@ -906,14 +1253,38 @@ def fuyao_base_url() -> str:
     return (os.getenv("FUYAO_BASE_URL") or FUYAO_BASE_URL).rstrip("/")
 
 
+def fuyao_api_json(
+    endpoint: str,
+    params: dict[str, Any],
+    *,
+    timeout: int = 20,
+) -> dict[str, Any]:
+    api_key = fuyao_api_key()
+    if not api_key:
+        raise RuntimeError("未配置 FUYAO_API_KEY")
+    url = f"{fuyao_base_url()}/{endpoint.lstrip('/')}?{urllib.parse.urlencode(params)}"
+    payload = urlopen_json(
+        url,
+        headers={"X-api-key": api_key},
+        retries=2,
+        timeout=timeout,
+    )
+    if not isinstance(payload, dict):
+        raise RuntimeError("扶摇接口返回格式不符合预期")
+    code = payload.get("code")
+    if code not in (None, 0):
+        raise RuntimeError(f"扶摇接口返回错误 {code}：{payload.get('message') or '未知错误'}")
+    return payload
+
+
 def fuyao_thscode(code: str) -> str:
     normalized = normalize_code(code)
     if is_hk_code(normalized):
         raise ValueError("Fuyao 财务接口当前仅用于 A 股")
-    if normalized.startswith(("6", "9")):
-        return f"{normalized}.SH"
-    if normalized.startswith(("8", "4")):
+    if is_bj_code_value(normalized):
         return f"{normalized}.BJ"
+    if is_sh_code_value(normalized):
+        return f"{normalized}.SH"
     return f"{normalized}.SZ"
 
 
@@ -1084,18 +1455,20 @@ def fuyao_report_date(row: dict[str, Any]) -> str:
     return text[:10]
 
 
-def fuyao_financial_report(code: str, statement_type: str, periods: int = FINANCIAL_REPORT_PERIODS) -> list[dict[str, Any]]:
-    api_key = fuyao_api_key()
-    if not api_key:
-        raise RuntimeError("未配置 FUYAO_API_KEY")
+def fuyao_financial_report(
+    code: str,
+    statement_type: str,
+    periods: int = FINANCIAL_REPORT_PERIODS,
+    *,
+    period: str = "annual",
+) -> list[dict[str, Any]]:
     endpoint = FUYAO_STATEMENT_ENDPOINTS[statement_type]
     params = {
         "thscode": fuyao_thscode(code),
-        "period": "annual",
+        "period": period,
         "limit": str(periods),
     }
-    url = f"{fuyao_base_url()}/{endpoint}?{urllib.parse.urlencode(params)}"
-    payload = urlopen_json(url, headers={"X-api-key": api_key}, retries=1, timeout=12)
+    payload = fuyao_api_json(endpoint, params)
     data = payload.get("data") if isinstance(payload, dict) else None
     rows = data.get("item") if isinstance(data, dict) else data
     if isinstance(rows, dict):
@@ -1111,7 +1484,16 @@ def fuyao_financial_report(code: str, statement_type: str, periods: int = FINANC
         report_date = fuyao_report_date(row)
         if not report_date:
             continue
-        record: dict[str, Any] = {"report_date": report_date, "_source": "fuyao"}
+        record: dict[str, Any] = {
+            "report_date": report_date,
+            "_source": "fuyao",
+            "_period": period,
+            "_fiscal_year": row.get("fiscal_year"),
+            "_fiscal_period": row.get("fiscal_period"),
+            "_report_date_ms": row.get("report_date_ms"),
+            "_period_end_ms": row.get("period_end_ms"),
+            "_currency": row.get("currency") or "CNY",
+        }
         for target, aliases in field_map.items():
             value = to_float(first_value_from_aliases(row, aliases))
             if value is not None:
@@ -1119,7 +1501,98 @@ def fuyao_financial_report(code: str, statement_type: str, periods: int = FINANC
         parsed.append(record)
 
     parsed.sort(key=lambda item: str(item.get("report_date") or ""), reverse=True)
-    return add_statement_yoy(parsed[:periods])
+    result = parsed[:periods]
+    return add_statement_yoy(result) if period == "annual" else result
+
+
+def fuyao_indicator_report(code: str, report: str) -> dict[str, Any]:
+    payload = fuyao_api_json(
+        "api/a-share/financials/indicators",
+        {"thscode": fuyao_thscode(code), "report": report},
+    )
+    data = payload.get("data") or {}
+    abilities = data.get("abilities") or []
+    if not isinstance(abilities, list):
+        raise RuntimeError("扶摇财务指标接口返回格式不符合预期")
+
+    values: dict[str, float | None] = {}
+    parsed_abilities: list[dict[str, Any]] = []
+    for ability in abilities:
+        if not isinstance(ability, dict):
+            continue
+        indicators = []
+        for item in ability.get("indicators") or []:
+            if not isinstance(item, dict) or not item.get("index_id"):
+                continue
+            value = to_float(item.get("value"))
+            values[str(item["index_id"])] = value
+            indicators.append({"index_id": str(item["index_id"]), "value": value})
+        parsed_abilities.append(
+            {
+                "ability": str(ability.get("ability") or ""),
+                "indicators": indicators,
+            }
+        )
+    if not values or not any(value is not None for value in values.values()):
+        raise RuntimeError(f"扶摇财务指标未返回 {report} 数据")
+    return {
+        "report": str(data.get("report") or report),
+        "values": values,
+        "abilities": parsed_abilities,
+        "_source": "fuyao",
+    }
+
+
+def latest_indicator_report_candidates(today: date | None = None) -> list[str]:
+    current = today or date.today()
+    year = current.year
+    if current.month >= 10:
+        candidates = [f"{year}-3", f"{year}-2", f"{year}-1"]
+    elif current.month >= 8:
+        candidates = [f"{year}-2", f"{year}-1"]
+    elif current.month >= 4:
+        candidates = [f"{year}-1"]
+    else:
+        candidates = [f"{year - 1}-4", f"{year - 1}-3"]
+    candidates.extend([f"{year - 1}-4", f"{year - 2}-4"])
+    return list(dict.fromkeys(candidates))
+
+
+def fuyao_financial_indicators(code: str) -> dict[str, Any]:
+    normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        raise ValueError("扶摇财务指标当前仅用于 A 股")
+
+    errors: list[str] = []
+    annual: dict[str, Any] | None = None
+    current_year = date.today().year
+    annual_years = [current_year - 1, current_year - 2]
+    if date.today().month < 4:
+        annual_years.reverse()
+    for year in annual_years:
+        try:
+            annual = fuyao_indicator_report(normalized, f"{year}-4")
+            break
+        except Exception as exc:
+            errors.append(str(exc))
+
+    latest: dict[str, Any] | None = None
+    for report in latest_indicator_report_candidates():
+        try:
+            latest = fuyao_indicator_report(normalized, report)
+            break
+        except Exception as exc:
+            errors.append(str(exc))
+
+    if annual is None and latest is None:
+        raise RuntimeError("；".join(errors[-3:]) or "扶摇财务指标暂无可用数据")
+    return {
+        "annual": annual,
+        "latest": latest or annual,
+        "annual_report": (annual or {}).get("report"),
+        "latest_report": (latest or annual or {}).get("report"),
+        "_source": "fuyao",
+    }
 
 
 def add_statement_yoy(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1558,6 +2031,72 @@ def dividend_history(code: str, page_size: int = 10) -> list[dict[str, Any]]:
         }
         for row in rows
     ]
+
+
+def fuyao_dividend_history(code: str) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        raise ValueError("扶摇分红事件当前仅用于 A 股")
+    payload = fuyao_api_json(
+        "api/a-share/corporate-actions/adjustment-factors",
+        {"thscode": fuyao_thscode(normalized)},
+    )
+    rows = (payload.get("data") or {}).get("item") or []
+    parsed: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        ex_date_ms = to_float(row.get("ex_date_ms"))
+        if not ex_date_ms:
+            continue
+        dividend_per_share = to_float(row.get("dividend_per_share"))
+        per_share_bonus = to_float(row.get("per_share_bonus"))
+        parsed.append(
+            {
+                "date": datetime.fromtimestamp(ex_date_ms / 1000).strftime("%Y-%m-%d"),
+                "bonus_rmb": dividend_per_share * 10 if dividend_per_share is not None else None,
+                "transfer_ratio": None,
+                "bonus_ratio": per_share_bonus * 10 if per_share_bonus is not None else None,
+                "plan": "已实施",
+                "_source": "fuyao",
+            }
+        )
+    parsed.sort(key=lambda item: item["date"], reverse=True)
+    return parsed
+
+
+def dividend_history_with_fuyao(code: str, page_size: int = 10) -> list[dict[str, Any]]:
+    normalized = normalize_code(code)
+    if is_hk_code(normalized):
+        return dividend_history(normalized, page_size)
+
+    fuyao_rows: list[dict[str, Any]] = []
+    legacy_rows: list[dict[str, Any]] = []
+    errors: list[str] = []
+    try:
+        fuyao_rows = fuyao_dividend_history(normalized)
+    except Exception as exc:
+        errors.append(f"扶摇：{exc}")
+    try:
+        legacy_rows = dividend_history(normalized, page_size)
+    except Exception as exc:
+        errors.append(f"原接口：{exc}")
+
+    if not fuyao_rows and not legacy_rows and errors:
+        raise RuntimeError("；".join(errors))
+    by_date = {
+        str(item.get("date") or ""): dict(item)
+        for item in legacy_rows
+        if item.get("date")
+    }
+    for item in fuyao_rows:
+        event_date = str(item.get("date") or "")
+        by_date[event_date] = {**by_date.get(event_date, {}), **item}
+    return sorted(
+        by_date.values(),
+        key=lambda item: str(item.get("date") or ""),
+        reverse=True,
+    )[:page_size]
 
 
 BUYBACK_PROGRESS_LABELS = {
@@ -2039,10 +2578,10 @@ def cninfo_orgid(code: str) -> str:
 
     if normalized in CNINFO_ORGID_MAP:
         return CNINFO_ORGID_MAP[normalized]
-    if normalized.startswith("6"):
-        return f"gssh0{normalized}"
-    if normalized.startswith(("8", "4")):
+    if is_bj_code_value(normalized):
         return f"gsbj0{normalized}"
+    if is_sh_code_value(normalized):
+        return f"gssh0{normalized}"
     return f"gssz0{normalized}"
 
 
@@ -2097,16 +2636,17 @@ def cninfo_annual_reports(code: str, page_size: int = 3) -> list[dict[str, Any]]
     normalized = normalize_code(code)
     if is_hk_code(normalized):
         return hkex_annual_reports(normalized, page_size)
-    is_sh = normalized.startswith(("6", "9"))
+    is_sh = is_sh_code_value(normalized)
+    is_bj = is_bj_code_value(normalized)
     payload = urllib.parse.urlencode(
         {
             "stock": f"{normalized},{cninfo_orgid(normalized)}",
             "tabName": "fulltext",
             "pageSize": str(page_size),
             "pageNum": "1",
-            "column": "sse" if is_sh else "szse",
+            "column": "third" if is_bj else "sse" if is_sh else "szse",
             "category": "category_ndbg_szsh;",
-            "plate": "sh" if is_sh else "sz",
+            "plate": "bj" if is_bj else "sh" if is_sh else "sz",
             "seDate": "",
             "searchkey": "",
             "secid": "",
@@ -2151,16 +2691,17 @@ def cninfo_periodic_reports(code: str, page_size: int = 20) -> list[dict[str, An
     normalized = normalize_code(code)
     if is_hk_code(normalized):
         return hkex_periodic_reports(normalized, page_size)
-    is_sh = normalized.startswith(("6", "9"))
+    is_sh = is_sh_code_value(normalized)
+    is_bj = is_bj_code_value(normalized)
     payload = urllib.parse.urlencode(
         {
             "stock": f"{normalized},{cninfo_orgid(normalized)}",
             "tabName": "fulltext",
             "pageSize": str(page_size),
             "pageNum": "1",
-            "column": "sse" if is_sh else "szse",
+            "column": "third" if is_bj else "sse" if is_sh else "szse",
             "category": "category_yjdbg_szsh;category_bndbg_szsh;category_ndbg_szsh;",
-            "plate": "sh" if is_sh else "sz",
+            "plate": "bj" if is_bj else "sh" if is_sh else "sz",
             "seDate": "",
             "searchkey": "",
             "secid": "",
@@ -2759,7 +3300,15 @@ def build_document_texts(
     cached = read_cache(normalized, "document_texts", allow_stale=False)
     if cached is not None and not force:
         data = cached.get("data") or {}
-        if data.get("schema_version") == DOCUMENT_TEXT_SCHEMA_VERSION and data.get("evidence_summary"):
+        has_annual_text = any(
+            doc.get("kind") == "annual_report" and doc.get("ok") and doc.get("text")
+            for doc in data.get("documents") or []
+        )
+        if (
+            data.get("schema_version") == DOCUMENT_TEXT_SCHEMA_VERSION
+            and data.get("evidence_summary")
+            and has_annual_text
+        ):
             summary = data.get("summary") or {}
             if progress_callback:
                 progress_callback(
@@ -5056,9 +5605,18 @@ def build_scorecards(
     if total_equity is None and total_assets is not None and total_liabilities is not None:
         total_equity = total_assets - total_liabilities
     cost = latest_value(income_statement, "营业成本")
+    indicator_bundle = extended.get("financial_indicators") or {}
+    annual_indicator_report = indicator_bundle.get("annual") or {}
+    annual_indicator_values = annual_indicator_report.get("values") or {}
 
     debt_ratio = total_liabilities / total_assets * 100 if total_assets and total_liabilities else None
     current_ratio = current_assets / current_liabilities if current_assets and current_liabilities else None
+    debt_ratio_calculated = debt_ratio is not None
+    current_ratio_calculated = current_ratio is not None
+    if debt_ratio is None:
+        debt_ratio = to_float(annual_indicator_values.get("assets_debt_ratio"))
+    if current_ratio is None:
+        current_ratio = to_float(annual_indicator_values.get("current_ratio"))
     cash_debt_ratio = cash / total_liabilities if cash and total_liabilities else None
     cash_profit_ratio = latest_annual_ocf / latest_annual_profit if latest_annual_ocf is not None and latest_annual_profit else None
     net_margin = net_profit / revenue * 100 if revenue and net_profit else None
@@ -5103,6 +5661,8 @@ def build_scorecards(
     annual_net_margin_avg = average(annual_net_margins)
     annual_cash_profit_avg = average(annual_cash_profit_ratios)
     annual_roe_latest = annual_roes[0] if annual_roes else None
+    if annual_roe_latest is None:
+        annual_roe_latest = to_float(annual_indicator_values.get("index_weighted_avg_roe"))
     annual_roe_avg = average(annual_roes)
     annual_debt_ratio_latest = annual_debt_ratios[0] if annual_debt_ratios else None
     annual_debt_ratio_avg = average(annual_debt_ratios)
@@ -5192,9 +5752,21 @@ def build_scorecards(
     resilience_cash_profit_ratio = annual_cash_profit_avg if annual_cash_profit_avg is not None else cash_profit_ratio
     resilience_cash_profit_source = annual_label if annual_cash_profit_avg is not None else f"{latest_annual_cash_label} / {latest_annual_income_label}"
     resilience_value_map = {
-        "debt_ratio": (debt_ratio, "%", latest_balance_label),
+        "debt_ratio": (
+            debt_ratio,
+            "%",
+            latest_balance_label
+            if debt_ratio_calculated
+            else f"扶摇财务指标 {annual_indicator_report.get('report') or ''}".strip(),
+        ),
         "debt_trend": (annual_debt_ratio_change, "百分点", annual_label),
-        "current_ratio": (current_ratio, "倍", latest_balance_label),
+        "current_ratio": (
+            current_ratio,
+            "倍",
+            latest_balance_label
+            if current_ratio_calculated
+            else f"扶摇财务指标 {annual_indicator_report.get('report') or ''}".strip(),
+        ),
         "cash_debt": (cash_debt_ratio, "倍", latest_balance_label),
         "cash_profit": (resilience_cash_profit_ratio, "倍", resilience_cash_profit_source),
     }
@@ -5744,6 +6316,11 @@ class ResearchBundle:
             "conclusion": display_conclusion,
             "readiness": readiness,
             "latest_financials": latest_financials(self.income_statement, self.balance_sheet, self.cash_flow),
+            "latest_period_financials": latest_period_financials(
+                extended.get("quarterly_income_statement") or [],
+                extended.get("quarterly_balance_sheet") or [],
+                extended.get("quarterly_cash_flow") or [],
+            ),
             "valuation_history": pe_history_summary(extended.get("pe_history") or [], self.quote.get("pe_ttm")),
             "data_dates": data_dates(
                 self.quote,
@@ -5756,8 +6333,12 @@ class ResearchBundle:
                 "income_statement": self.income_statement,
                 "balance_sheet": self.balance_sheet,
                 "cash_flow": self.cash_flow,
+                "quarterly_income_statement": extended.get("quarterly_income_statement") or [],
+                "quarterly_balance_sheet": extended.get("quarterly_balance_sheet") or [],
+                "quarterly_cash_flow": extended.get("quarterly_cash_flow") or [],
             },
             "external": {
+                "financial_indicators": extended.get("financial_indicators") or {},
                 "concepts": extended.get("concepts") or {"total": 0, "boards": [], "tags": []},
                 "reports": extended.get("reports") or [],
                 "dividends": extended.get("dividends") or [],
@@ -5797,6 +6378,48 @@ def latest_financials(
     }
 
 
+def latest_period_financials(
+    income_statement: list[dict[str, Any]],
+    balance_sheet: list[dict[str, Any]],
+    cash_flow: list[dict[str, Any]],
+) -> dict[str, Any]:
+    income = income_statement[0] if income_statement else {}
+    balance = balance_sheet[0] if balance_sheet else {}
+    cash = cash_flow[0] if cash_flow else {}
+    report_date = max(
+        (
+            str(row.get("report_date") or "")
+            for row in (income, balance, cash)
+            if row
+        ),
+        default="",
+    )
+    fiscal_period = (
+        income.get("_fiscal_period")
+        or balance.get("_fiscal_period")
+        or cash.get("_fiscal_period")
+    )
+    net_profit = first_existing(
+        [income],
+        ["归属于母公司所有者的净利润", "净利润"],
+    )
+    return {
+        "report_date": report_date or None,
+        "fiscal_year": income.get("_fiscal_year") or balance.get("_fiscal_year"),
+        "fiscal_period": fiscal_period,
+        "cumulative": fiscal_period in {"Q1", "Q2", "Q3"},
+        "revenue": safe_round(to_float(income.get("营业收入")), 0),
+        "net_profit": safe_round(net_profit, 0),
+        "operating_cash_flow": safe_round(
+            to_float(cash.get("经营活动产生的现金流量净额")),
+            0,
+        ),
+        "total_assets": safe_round(to_float(balance.get("资产总计")), 0),
+        "total_liabilities": safe_round(to_float(balance.get("负债合计")), 0),
+        "source": "fuyao" if report_date else None,
+    }
+
+
 def data_dates(
     quote: dict[str, Any],
     income_statement: list[dict[str, Any]],
@@ -5813,11 +6436,17 @@ def data_dates(
     news = extended.get("news") or []
     margin = extended.get("margin") or []
     block_trades_data = extended.get("block_trades") or []
+    quarterly_income = extended.get("quarterly_income_statement") or []
+    financial_indicators = extended.get("financial_indicators") or {}
     return {
         "quote_as_of": quote.get("as_of"),
         "income_statement": income_statement[0].get("report_date") if income_statement else None,
         "balance_sheet": balance_sheet[0].get("report_date") if balance_sheet else None,
         "cash_flow": cash_flow[0].get("report_date") if cash_flow else None,
+        "latest_quarterly_statement": (
+            quarterly_income[0].get("report_date") if quarterly_income else None
+        ),
+        "latest_financial_indicator": financial_indicators.get("latest_report"),
         "latest_report": reports[0].get("publish_date") if reports else None,
         "latest_announcement": announcements[0].get("date") if announcements else None,
         "latest_dividend": dividends[0].get("date") if dividends else None,
@@ -6159,24 +6788,43 @@ def call_ai_messages(
     }
     if extra_body:
         body.update(extra_body)
-    request = urllib.request.Request(
-        f"{config['base_url']}/chat/completions",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {config['api_key']}",
-        },
-        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            text = response.read().decode("utf-8", errors="ignore")
-    except urllib.error.HTTPError as exc:
-        error_body = exc.read().decode("utf-8", errors="ignore")
-        raise RuntimeError(ai_http_error_message(exc.code, error_body)) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"AI 接口连接失败：{exc.reason}") from exc
-    except Exception as exc:
-        raise RuntimeError(f"AI 接口请求失败：{exc}") from exc
+    request_data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    text = ""
+    last_error: Exception | None = None
+    for attempt in range(3):
+        request = urllib.request.Request(
+            f"{config['base_url']}/chat/completions",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {config['api_key']}",
+            },
+            data=request_data,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                text = response.read().decode("utf-8", errors="ignore")
+            break
+        except urllib.error.HTTPError as exc:
+            error_body = exc.read().decode("utf-8", errors="ignore")
+            if attempt < 2 and (exc.code == 429 or exc.code >= 500):
+                last_error = RuntimeError(ai_http_error_message(exc.code, error_body))
+                time.sleep(2 ** attempt)
+                continue
+            raise RuntimeError(ai_http_error_message(exc.code, error_body)) from exc
+        except urllib.error.URLError as exc:
+            last_error = RuntimeError(f"AI 接口连接失败：{exc.reason}")
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error from exc
+        except Exception as exc:
+            last_error = RuntimeError(f"AI 接口请求失败：{exc}")
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            raise last_error from exc
+    if not text:
+        raise last_error or RuntimeError("AI 接口未返回有效内容")
     data = json.loads(text)
     content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
     if not content:
@@ -6260,6 +6908,17 @@ GROWTH_TABLE_KEYWORDS = [
     "增长率（%）",
 ]
 
+VALUATION_TABLE_KEYWORDS = [
+    "盈利预测和财务指标",
+    "盈利预测与估值",
+    "盈利预测",
+    "主要财务指标预测",
+    "每股收益(EPS)",
+    "每股收益（EPS）",
+    "每股净资产",
+    "目标价",
+]
+
 
 def growth_table_snippets_from_documents(documents: dict[str, Any], *, limit: int = 8) -> list[dict[str, Any]]:
     snippets: list[dict[str, Any]] = []
@@ -6311,6 +6970,60 @@ def growth_table_snippets_from_documents(documents: dict[str, Any], *, limit: in
     return snippets
 
 
+def valuation_table_snippets_from_documents(
+    documents: dict[str, Any],
+    *,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    snippets: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    used_positions: dict[str, list[int]] = {}
+    for doc in documents.get("documents") or []:
+        if doc.get("kind") not in {"research_report", "latest_periodic_report"}:
+            continue
+        text = str(doc.get("text") or "")
+        if not text:
+            continue
+        doc_key = str(doc.get("title") or doc.get("source") or doc.get("kind") or "")
+        used_positions.setdefault(doc_key, [])
+        doc_added = 0
+        max_per_doc = 2 if doc.get("kind") == "research_report" else 1
+        for keyword in VALUATION_TABLE_KEYWORDS:
+            search_from = 0
+            while len(snippets) < limit and doc_added < max_per_doc:
+                pos = text.find(keyword, search_from)
+                if pos < 0:
+                    break
+                search_from = pos + len(keyword)
+                if any(abs(pos - used) < 1400 for used in used_positions[doc_key]):
+                    continue
+                start = max(0, pos - 260)
+                end = min(len(text), pos + 1500)
+                snippet = compact_whitespace(text[start:end])
+                key = snippet[:200]
+                if key in seen:
+                    continue
+                seen.add(key)
+                used_positions[doc_key].append(pos)
+                doc_added += 1
+                snippets.append(
+                    {
+                        "document_kind": doc.get("kind"),
+                        "document_title": doc.get("title"),
+                        "document_date": doc.get("date"),
+                        "source": doc.get("source"),
+                        "keyword": keyword,
+                        "snippet": snippet[:1400],
+                    }
+                )
+                break
+            if len(snippets) >= limit or doc_added >= max_per_doc:
+                break
+        if len(snippets) >= limit:
+            break
+    return snippets
+
+
 def ai_evidence_payload(documents: dict[str, Any], *, event_materials: dict[str, Any] | None = None, per_category: int = 20) -> dict[str, Any]:
     summary = documents.get("summary") or {}
     evidence_summary = documents.get("evidence_summary") or {}
@@ -6326,6 +7039,10 @@ def ai_evidence_payload(documents: dict[str, Any], *, event_materials: dict[str,
                 snippets = topic.get("snippets") or []
                 annual_topics.append(
                     {
+                        "document_kind": doc.get("kind"),
+                        "document_title": doc.get("title"),
+                        "document_date": doc.get("date"),
+                        "source": doc.get("source"),
                         "id": topic.get("id"),
                         "name": topic.get("name"),
                         "coverage": topic.get("coverage"),
@@ -6394,6 +7111,7 @@ def ai_evidence_payload(documents: dict[str, Any], *, event_materials: dict[str,
         "research_topic_summary": documents.get("research_topic_summary") or {},
         "research_topics": research_topics[:40],
         "growth_table_snippets": growth_table_snippets_from_documents(documents),
+        "valuation_table_snippets": valuation_table_snippets_from_documents(documents),
         "event_materials": event_materials or {"items": [], "counts": {}, "total": 0},
         "candidates": candidates,
     }
@@ -6812,7 +7530,7 @@ def build_ai_subjective_score(code: str, *, force: bool = False) -> dict[str, An
     return result
 
 
-V2_RUBRIC_VERSION = "v2.6.5"
+V2_RUBRIC_VERSION = "v2.9.3"
 V2_DIMENSION_WEIGHTS = {
     "financial_resilience": 0.20,
     "moat_quality": 0.25,
@@ -6864,7 +7582,7 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
         "不得补充输入之外的事实，不得给买入卖出建议。输出必须是严格JSON。"
     )
     user = {
-        "task": "请对护城河质量、增长潜力、治理与资本配置给出AI证据分；同时对五个维度给出对应的表格点评和总结。",
+        "task": "请先还原公司的商业模式，再对护城河质量、增长潜力、治理与资本配置给出AI证据分，并输出五维解释、增长质量和反向验证。",
         "rubric_version": V2_RUBRIC_VERSION,
         "score_scale": {
             "10": "证据充分且方向非常强",
@@ -6883,6 +7601,16 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
             "如果公司是金融、保险、银行或券商，增长拆解不得强行使用普通企业毛利率/产品毛利额口径；应改用保费、NBV、新业务价值率、综合成本率COR、净利差、手续费收入、投资收益、AUM、承保利润、ROE、净利润等金融行业口径。",
             "增长潜力的未来判断只做未来1-3年的区间/方向判断，不输出确定性单点预测；必须写清依据、风险和置信度。",
             "分产品利润默认按毛利额或利润贡献线索理解；除非输入材料明确披露产品级净利润，否则不得声称已取得分产品净利润。",
+            "商业模式总览不参与评分。必须回答公司卖什么、谁付钱、如何形成收入、主要成本与资金占用在哪里、利润和现金流如何产生；证据不足时明确写材料未披露。",
+            "增长质量必须评价增长对资本开支、营运资金和外部融资的依赖，以及经营现金流和自由现金流能否支持扩张；不得只根据收入增速判断增长质量。",
+            "增长质量评价的是生意扩张的资金效率；治理与资本配置评价的是管理层如何选择和执行资金用途，二者不得重复扣分。",
+            "没有可靠的增量投入资本回报数据时，只能使用资本开支/经营现金流、自由现金流保留率、净现比、应收和存货等代理证据，不得编造ROIC。",
+            "资本开支后自由现金保留率只能证明经营现金流扣除资本开支后的保留程度，不能据此断言现金流覆盖分红、回购或全部扩张项目。",
+            "留存利润增量回报代理不等于增量ROIC，也不能单独证明资本使用高效；在增长质量中只能标注为待与新增产能、利润增量和项目兑现交叉验证的代理线索。",
+            "增长质量不得评价分红回购政策或管理层资金用途；这些内容属于治理与资本配置。不得使用“完全、零依赖、全部覆盖”等绝对结论，除非输入数据逐项直接支持。",
+            "增长质量每一行的status必须包含输入中的明确指标或材料事实；如果没有应收、存货、借款或融资数据，必须写材料未披露，不能从商业模式常识推断。",
+            "反向验证不参与评分。必须提出最有力的看空逻辑、可观察的投资逻辑失效条件和下一期需跟踪的指标；不得使用空泛的行业竞争风险作为失败条件。",
+            "失败条件必须尽量写成可验证的经营信号；输入材料没有可靠阈值时使用连续恶化、显著偏离等方向条件，不得编造精确数值。",
             "治理与资本配置只评价管理层如何使用股东资金、保护股东利益、遵守治理规范并执行长期战略，不评价股票价格，也不把一般外部风险混入该分数。",
             "治理与资本配置必须结合近五年资本开支、自由现金流、留存利润转化、股本变化、分红连续性、商誉、回购、并购、募集资金、关联交易、处罚和管理层承诺兑现情况。",
             "“留存利润增量回报代理”的口径是近五年净利润增量除以未分配利润增量，只用于观察留存资金对应的盈利改善，不代表实际投资回报率，也不等于股东现金回报。",
@@ -6896,7 +7624,22 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
             "估值安全垫点评必须覆盖历史估值位置、当前估值与增长匹配、前瞻估值、股东现金回报四个维度；没有可靠预测数字时明确写材料不足，不得编造预测PE、EPS或目标价。",
             "股东现金回报必须区分股息率、已实施且有效的回购、注销式回购、员工持股/股权激励用途回购；不得把计划回购额度当成已经实现的现金回报。",
             "前瞻估值需要优先使用多篇研报的盈利预测与估值专题、最新一期季报/半年报经营变化；区分盈利预测本身和估值倍数假设。",
+            "情景估值必须优先使用payload.valuation_materials：先核对annual_fundamentals、latest_period和latest_growth_signals，再交叉验证analyst_eps_forecasts与forecast_table_snippets中的逐份预测、共识中位数、预测区间和分歧度，最后参考historical_valuation与专题证据。",
+            "接口EPS预测与研报原文预测表不一致时，不得静默选择其中一个；必须在basis中说明冲突，并采用更保守或样本更多的口径。",
+            "采用PB的金融企业，fundamental_change_pct只能表示每股净资产变化；应优先使用多年净资产轨迹、最新净资产变化及研报原文中的BVPS/ROE预测，不得用EPS增速直接替代。缺少可靠BVPS或净资产依据时返回null。",
+            "基准情景的基本面变化应优先锚定多机构预测共识；悲观和乐观情景只能根据研报预测区间、历史波动、最新一期变化和明确风险/催化进行调整，不得凭空扩大区间。",
+            "analyst_eps_forecasts少于2份时必须降低把握度并在basis中说明；没有数值预测且历史盈利轨迹不足时，fundamental_change_pct必须返回null。",
+            "目标PE/PB必须与payload.valuation_materials.historical_valuation中的当前分位和历史区间相匹配；若认为历史估值制度发生变化，必须在basis中给出输入材料里的明确依据。",
+            "PE情景必须同时输出forecast_target_year和fundamental_target_value（目标EPS）；PB情景对应目标BVPS。系统将以current_implied_eps或current_implied_bvps为基准重新计算fundamental_change_pct，因此目标值、年份和文字依据必须一致。",
+            "悲观、基准、乐观三种情景必须使用同一个目标年份，优先选择至少3家机构都有预测的最远年度（通常为当前年度后2年）；只有远期预测不足时才能退回下一年度或历史趋势。",
+            "如果目标EPS/BVPS超出券商预测区间，assumption_source必须写压力测试或超预期假设，basis必须明确说明这是AI基于风险/催化做的调整，绝不能声称它来自最保守或最乐观研报预测。",
+            "三种情景必须分别给出probability_pct，表示基于当前材料的AI情景权重；概率只能使用5%的整数步长，三项合计必须为100%。判断时要结合最新经营变化、研报预测分歧、明确风险和催化，不得机械固定为常数。",
+            "情景概率不是统计学胜率，也不参与五维总分；材料不足时应让概率更集中于基准情景，并在basis中说明不确定性，不能用伪精确概率掩盖证据缺口。",
             "估值情景只输出悲观、基准、乐观三种定性或区间判断，并分别写清触发条件、估值含义和主要风险，不得给出买入卖出建议。",
+            "情景估值必须在PE或PB中选择一种可用口径：普通盈利企业优先PE，银行保险券商等金融企业优先PB；当前PE/PB不可用时不得强行估算。",
+            "情景估值中的fundamental_change_pct表示未来1-3年每股收益或每股净资产相对当前基准的累计变化百分比，只能根据输入中的历史增长、最新定期报告和研报预测给出。",
+            "target_multiple_low和target_multiple_high必须是合理估值倍数区间，参考当前倍数、历史估值位置和输入材料；不得直接输出目标价，目标价值由系统计算。",
+            "情景估值假设必须保持悲观、基准、乐观顺序一致；材料不足时将数值字段返回null，不得为了完整而编造。",
             "财务抗压性只做解释，不重新打分：逐项解释核心指标数值形成原因、该数值对偿债/现金流安全的含义，以及它为什么支撑或拖累规则总分。",
             "财务抗压性点评的metric必须使用payload.rule_cards.financial_resilience.metrics里的指标名称；comment不能只复述数值，必须结合公司类型、商业模式、年报专题、研报专题、公告/事件材料解释这些指标为什么会形成。",
             "财务抗压性总结必须回答：抗压能力来自财务结构还是商业模式；哪些经营压力可能破坏这种抗压性；当前分数为什么合理。",
@@ -6906,6 +7649,16 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
         ],
         "output_schema": {
             "overall": "80字以内总结",
+            "business_model": {
+                "summary": "120字以内说明公司靠什么赚钱，以及利润和现金流的核心来源",
+                "items": [
+                    {
+                        "dimension": "产品与服务/客户与需求/收入方式/成本与资金占用/利润与现金流引擎/商业模式特征",
+                        "finding": "从年报、研报和公告中提炼的事实或材料未披露",
+                        "comment": "60字以内解释其投资含义",
+                    }
+                ],
+            },
             "financial_resilience_review": {
                 "summary": "120字以内，解释财务抗压性总分及主要支撑/拖累因素",
                 "metric_comments": [
@@ -6947,6 +7700,14 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
                         "confidence": "高/中/低",
                     }
                 ],
+                "capital_quality_rows": [
+                    {
+                        "dimension": "资本开支强度/营运资金占用/现金流自我支持/增量回报线索/外部融资依赖",
+                        "status": "相关指标、业务事实或材料未披露",
+                        "comment": "60字以内说明它如何影响增长质量",
+                    }
+                ],
+                "capital_quality_summary": "100字以内总结增长是否轻资本、能否自我造血以及最重要的资金约束",
             },
             "valuation_safety_review": {
                 "summary": "120字以内，解释估值安全垫规则总分、主要支撑和最关键的估值假设",
@@ -6960,9 +7721,18 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
                 "scenarios": [
                     {
                         "scenario": "悲观/基准/乐观",
+                        "probability_pct": "该情景AI权重，0到100的整数且为5的倍数；三种情景合计100",
                         "trigger": "该情景成立的经营或盈利条件",
                         "valuation_view": "该情景下当前估值的安全程度",
                         "risk": "最关键的不确定性",
+                        "method": "PE/PB/无法估算",
+                        "fundamental_change_pct": "未来1-3年EPS或每股净资产相对当前累计变化百分比；材料不足返回null",
+                        "forecast_target_year": "采用的预测目标年份；材料不足返回null",
+                        "fundamental_target_value": "PE填写目标EPS，PB填写目标BVPS；材料不足返回null",
+                        "assumption_source": "研报共识/研报下沿/研报上沿/压力测试/超预期假设/历史趋势",
+                        "target_multiple_low": "该情景合理PE或PB下限；材料不足返回null",
+                        "target_multiple_high": "该情景合理PE或PB上限；材料不足返回null",
+                        "basis": "假设依据；必须注明采用的年度基准、研报样本数或预测区间、最新一期变化和历史估值分位，缺失项也要明确说明",
                     }
                 ],
             },
@@ -6988,6 +7758,17 @@ def v2_ai_prompt(payload: dict[str, Any]) -> list[dict[str, str]]:
                 }
             ],
             "risk_alerts": ["需要放到风险提示区的事项，最多5条"],
+            "reverse_validation": {
+                "bear_case": "150字以内，给出当前证据支持的最强看空逻辑",
+                "failure_conditions": [
+                    {
+                        "signal": "需要观察的经营或财务信号",
+                        "trigger": "投资逻辑需要重审的可验证条件",
+                        "implication": "该条件会推翻哪一项核心判断",
+                    }
+                ],
+                "next_report_checks": ["下一份定期报告最值得检查的事项，最多5条"],
+            },
         },
         "payload": payload,
     }
@@ -7015,6 +7796,50 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
             "evidence": [str(x)[:160] for x in (item.get("evidence") or [])[:3]],
             "risks": [str(x)[:160] for x in (item.get("risks") or [])[:3]],
         }
+
+    business_model_raw = raw.get("business_model") if isinstance(raw.get("business_model"), dict) else {}
+    allowed_business_dimensions = {
+        "产品与服务",
+        "客户与需求",
+        "收入方式",
+        "成本与资金占用",
+        "利润与现金流引擎",
+        "商业模式特征",
+    }
+    business_dimension_aliases = {
+        "产品与服务": ["产品", "服务", "业务"],
+        "客户与需求": ["客户", "需求", "客群"],
+        "收入方式": ["收入", "收费", "渠道", "变现"],
+        "成本与资金占用": ["成本", "资金占用", "营运资金"],
+        "利润与现金流引擎": ["利润", "现金流", "盈利引擎"],
+        "商业模式特征": ["商业模式", "模式特征", "生意特征"],
+    }
+    business_model_items = []
+    for item in business_model_raw.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        dimension = str(item.get("dimension") or "").strip()
+        finding = str(item.get("finding") or "").strip()
+        if dimension not in allowed_business_dimensions:
+            dimension = next(
+                (
+                    canonical
+                    for canonical, aliases in business_dimension_aliases.items()
+                    if any(alias in dimension for alias in aliases)
+                ),
+                "",
+            )
+        if not dimension or not finding:
+            continue
+        if any(existing.get("dimension") == dimension for existing in business_model_items):
+            continue
+        business_model_items.append(
+            {
+                "dimension": dimension,
+                "finding": finding[:220],
+                "comment": str(item.get("comment") or "")[:180],
+            }
+        )
     financial_review_raw = raw.get("financial_resilience_review") if isinstance(raw.get("financial_resilience_review"), dict) else {}
     raw_metric_comments = (
         financial_review_raw.get("metric_comments")
@@ -7099,6 +7924,34 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    capital_quality_rows = []
+    allowed_capital_quality_dimensions = {
+        "资本开支强度",
+        "营运资金占用",
+        "现金流自我支持",
+        "增量回报线索",
+        "外部融资依赖",
+    }
+    raw_capital_quality_rows = (
+        growth_review_raw.get("capital_quality_rows")
+        if isinstance(growth_review_raw.get("capital_quality_rows"), list)
+        else []
+    )
+    for item in raw_capital_quality_rows:
+        if not isinstance(item, dict):
+            continue
+        dimension = str(item.get("dimension") or "").strip()
+        comment = str(item.get("comment") or "").strip()
+        if dimension not in allowed_capital_quality_dimensions or not comment:
+            continue
+        capital_quality_rows.append(
+            {
+                "dimension": dimension,
+                "status": str(item.get("status") or "材料未披露")[:180],
+                "comment": comment[:180],
+            }
+        )
+
     valuation_review_raw = raw.get("valuation_safety_review") if isinstance(raw.get("valuation_safety_review"), dict) else {}
     valuation_comments = []
     raw_valuation_comments = (
@@ -7139,14 +7992,74 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
         scenario = str(item.get("scenario") or "").strip()
         if scenario not in {"悲观", "基准", "乐观"}:
             continue
+        probability = to_float(item.get("probability_pct"))
+        method = str(item.get("method") or "").strip().upper()
+        if method not in {"PE", "PB"}:
+            method = ""
+        fundamental_change = to_float(item.get("fundamental_change_pct"))
+        forecast_target_year = to_float(item.get("forecast_target_year"))
+        fundamental_target_value = to_float(item.get("fundamental_target_value"))
+        multiple_low = to_float(item.get("target_multiple_low"))
+        multiple_high = to_float(item.get("target_multiple_high"))
+        if multiple_low is not None and multiple_high is not None and multiple_low > multiple_high:
+            multiple_low, multiple_high = multiple_high, multiple_low
         valuation_scenarios.append(
             {
                 "scenario": scenario,
+                "probability_pct": max(0.0, min(100.0, probability))
+                if probability is not None
+                else None,
                 "trigger": str(item.get("trigger") or "")[:180],
                 "valuation_view": str(item.get("valuation_view") or "")[:180],
                 "risk": str(item.get("risk") or "")[:160],
+                "method": method,
+                "fundamental_change_pct": (
+                    max(-80.0, min(300.0, fundamental_change)) if fundamental_change is not None else None
+                ),
+                "forecast_target_year": int(forecast_target_year)
+                if forecast_target_year is not None and 2000 <= forecast_target_year <= 2100
+                else None,
+                "fundamental_target_value": (
+                    max(0.001, min(1000000.0, fundamental_target_value))
+                    if fundamental_target_value is not None
+                    else None
+                ),
+                "assumption_source": str(item.get("assumption_source") or "")[:40],
+                "target_multiple_low": (
+                    max(0.1, min(200.0, multiple_low)) if multiple_low is not None else None
+                ),
+                "target_multiple_high": (
+                    max(0.1, min(200.0, multiple_high)) if multiple_high is not None else None
+                ),
+                "basis": str(item.get("basis") or "")[:360],
             }
         )
+    raw_probabilities = [
+        to_float(item.get("probability_pct"))
+        for item in valuation_scenarios
+    ]
+    if (
+        len(valuation_scenarios) == 3
+        and all(value is not None for value in raw_probabilities)
+        and sum(value for value in raw_probabilities if value is not None) > 0
+    ):
+        total_probability = sum(value for value in raw_probabilities if value is not None)
+        exact_units = [
+            float(value) / total_probability * 20
+            for value in raw_probabilities
+            if value is not None
+        ]
+        units = [int(math.floor(value)) for value in exact_units]
+        remaining = 20 - sum(units)
+        order = sorted(
+            range(len(exact_units)),
+            key=lambda index: exact_units[index] - units[index],
+            reverse=True,
+        )
+        for index in order[:remaining]:
+            units[index] += 1
+        for item, probability_units in zip(valuation_scenarios, units):
+            item["probability_pct"] = probability_units * 5
 
     governance_review_raw = raw.get("governance_capital_review") if isinstance(raw.get("governance_capital_review"), dict) else {}
     governance_comments = []
@@ -7176,8 +8089,29 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
+    reverse_validation_raw = raw.get("reverse_validation") if isinstance(raw.get("reverse_validation"), dict) else {}
+    failure_conditions = []
+    for item in reverse_validation_raw.get("failure_conditions") or []:
+        if not isinstance(item, dict):
+            continue
+        signal = str(item.get("signal") or "").strip()
+        trigger = str(item.get("trigger") or "").strip()
+        if not signal or not trigger:
+            continue
+        failure_conditions.append(
+            {
+                "signal": signal[:140],
+                "trigger": trigger[:220],
+                "implication": str(item.get("implication") or "")[:180],
+            }
+        )
+
     return {
         "overall": str(raw.get("overall") or "")[:220],
+        "business_model": {
+            "summary": str(business_model_raw.get("summary") or "")[:260],
+            "items": business_model_items[:6],
+        },
         "financial_resilience_review": {
             "summary": str(financial_review_raw.get("summary") or "")[:220],
             "metric_comments": dict(list(metric_comments.items())[:8]),
@@ -7190,6 +8124,8 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
             "summary": str(growth_review_raw.get("summary") or "")[:240],
             "historical_rows": historical_rows[:8],
             "forecast_rows": forecast_rows[:8],
+            "capital_quality_rows": capital_quality_rows[:5],
+            "capital_quality_summary": str(growth_review_raw.get("capital_quality_summary") or "")[:220],
         },
         "valuation_safety_review": {
             "summary": str(valuation_review_raw.get("summary") or "")[:240],
@@ -7204,6 +8140,13 @@ def normalize_v2_ai_score(raw: dict[str, Any]) -> dict[str, Any]:
         },
         "dimensions": dimensions,
         "risk_alerts": [str(x)[:160] for x in (raw.get("risk_alerts") or [])[:5]],
+        "reverse_validation": {
+            "bear_case": str(reverse_validation_raw.get("bear_case") or "")[:320],
+            "failure_conditions": failure_conditions[:5],
+            "next_report_checks": [
+                str(x)[:180] for x in (reverse_validation_raw.get("next_report_checks") or [])[:5]
+            ],
+        },
     }
 
 
@@ -7311,6 +8254,337 @@ def selected_topics_for_growth(evidence_payload: dict[str, Any] | None) -> dict[
     }
 
 
+def compact_annual_valuation_trajectory(research: dict[str, Any], *, limit: int = 6) -> dict[str, Any]:
+    statements = research.get("statements") or {}
+    income_rows = annual_records(statements.get("income_statement") or [])
+    balance_rows = annual_records(statements.get("balance_sheet") or [])
+    balance_by_year = {
+        str(row.get("report_date") or "")[:4]: row
+        for row in balance_rows
+        if str(row.get("report_date") or "")[:4].isdigit()
+    }
+    rows = []
+    for income in income_rows[:limit]:
+        year = str(income.get("report_date") or "")[:4]
+        if not year.isdigit():
+            continue
+        balance = balance_by_year.get(year) or {}
+        revenue = to_float(income.get("营业收入"))
+        net_profit = first_existing_in_record(
+            income,
+            ["归属于母公司所有者的净利润", "归属于母公司股东的净利润", "净利润"],
+        )
+        net_assets = first_existing_in_record(
+            balance,
+            ["归属于母公司所有者权益合计", "归属于母公司股东权益合计", "所有者权益合计", "股东权益合计"],
+        )
+        net_profit_yoy = to_float(
+            income.get("归属于母公司所有者的净利润_yoy")
+            or income.get("归属于母公司股东的净利润_yoy")
+            or income.get("净利润_yoy")
+        )
+        rows.append(
+            {
+                "year": int(year),
+                "report_date": income.get("report_date"),
+                "revenue_yi": safe_round(revenue / 100000000, 2) if revenue is not None else None,
+                "parent_net_profit_yi": safe_round(net_profit / 100000000, 2) if net_profit is not None else None,
+                "basic_eps": safe_round(to_float(income.get("基本每股收益")), 4),
+                "net_assets_yi": safe_round(net_assets / 100000000, 2) if net_assets is not None else None,
+                "revenue_yoy_pct": safe_round(to_float(income.get("营业收入_yoy")) * 100, 1)
+                if to_float(income.get("营业收入_yoy")) is not None
+                else None,
+                "net_profit_yoy_pct": safe_round(net_profit_yoy * 100, 1)
+                if net_profit_yoy is not None
+                else None,
+                "eps_yoy_pct": safe_round(to_float(income.get("基本每股收益_yoy")) * 100, 1)
+                if to_float(income.get("基本每股收益_yoy")) is not None
+                else None,
+                "net_assets_yoy_pct": safe_round(to_float(balance.get("所有者权益合计_yoy")) * 100, 1)
+                if to_float(balance.get("所有者权益合计_yoy")) is not None
+                else None,
+            }
+        )
+    net_profit_key = next(
+        (
+            key
+            for key in ["归属于母公司所有者的净利润", "归属于母公司股东的净利润", "净利润"]
+            if any(isinstance(row.get(key), (int, float)) for row in income_rows)
+        ),
+        "净利润",
+    )
+    net_assets_key = next(
+        (
+            key
+            for key in ["归属于母公司所有者权益合计", "归属于母公司股东权益合计", "所有者权益合计", "股东权益合计"]
+            if any(isinstance(row.get(key), (int, float)) for row in balance_rows)
+        ),
+        "所有者权益合计",
+    )
+
+    def growth_percent(records: list[dict[str, Any]], key: str, years: int) -> float | None:
+        value = cagr_span(records, key, max_years=years)
+        return safe_round(value * 100, 1) if value is not None else None
+
+    return {
+        "currency": (income_rows[0].get("_currency") if income_rows else None)
+        or (research.get("quote") or {}).get("currency")
+        or "CNY",
+        "unit": "亿元（每股收益除外）",
+        "rows": rows,
+        "trend": {
+            "revenue_3y_cagr_pct": growth_percent(income_rows, "营业收入", 3),
+            "net_profit_3y_cagr_pct": growth_percent(income_rows, net_profit_key, 3),
+            "eps_3y_cagr_pct": growth_percent(income_rows, "基本每股收益", 3),
+            "net_assets_3y_cagr_pct": growth_percent(balance_rows, net_assets_key, 3),
+            "revenue_5y_cagr_pct": growth_percent(income_rows, "营业收入", 5),
+            "net_profit_5y_cagr_pct": growth_percent(income_rows, net_profit_key, 5),
+            "net_assets_5y_cagr_pct": growth_percent(balance_rows, net_assets_key, 5),
+        },
+    }
+
+
+def analyst_eps_forecast_snapshot(research: dict[str, Any], *, limit: int = 10) -> dict[str, Any]:
+    reports = []
+    seen = set()
+    grouped: dict[int, list[float]] = {}
+    grouped_orgs: dict[int, set[str]] = {}
+    for item in ((research.get("external") or {}).get("reports") or [])[:limit]:
+        if not isinstance(item, dict):
+            continue
+        key = (
+            str(item.get("org") or ""),
+            str(item.get("publish_date") or ""),
+            str(item.get("title") or ""),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        publish_date = str(item.get("publish_date") or "")
+        publish_year = int(publish_date[:4]) if publish_date[:4].isdigit() else None
+        forecasts = []
+        for offset, field in enumerate(["eps_this_year", "eps_next_year", "eps_next_two_year"]):
+            value = to_float(item.get(field))
+            target_year = publish_year + offset if publish_year is not None else None
+            forecasts.append({"target_year": target_year, "eps": safe_round(value, 4)})
+            if value is not None and target_year is not None:
+                grouped.setdefault(target_year, []).append(value)
+                grouped_orgs.setdefault(target_year, set()).add(str(item.get("org") or "未知机构"))
+        if any(row["eps"] is not None for row in forecasts):
+            reports.append(
+                {
+                    "date": publish_date,
+                    "institution": item.get("org"),
+                    "title": item.get("title"),
+                    "rating": item.get("rating"),
+                    "forecasts": forecasts,
+                }
+            )
+
+    latest_actual = (compact_annual_valuation_trajectory(research, limit=1).get("rows") or [{}])[0]
+    latest_actual_eps = to_float(latest_actual.get("basic_eps"))
+    quote = research.get("quote") or {}
+    current_price = to_float(quote.get("price"))
+    current_pe = to_float(quote.get("pe_ttm"))
+    current_implied_eps = (
+        current_price / current_pe
+        if current_price is not None and current_pe is not None and current_pe > 0
+        else None
+    )
+    consensus = []
+    for target_year in sorted(grouped):
+        values = sorted(grouped[target_year])
+        middle = len(values) // 2
+        median = values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2
+        dispersion = (max(values) - min(values)) / abs(median) * 100 if median else None
+        consensus.append(
+            {
+                "target_year": target_year,
+                "sample_count": len(values),
+                "institution_count": len(grouped_orgs.get(target_year) or set()),
+                "eps_median": safe_round(median, 4),
+                "eps_low": safe_round(min(values), 4),
+                "eps_high": safe_round(max(values), 4),
+                "dispersion_pct": safe_round(dispersion, 1),
+                "change_vs_latest_actual_pct": safe_round((median / latest_actual_eps - 1) * 100, 1)
+                if latest_actual_eps not in (None, 0)
+                else None,
+                "change_vs_current_implied_eps_pct": safe_round(
+                    (median / current_implied_eps - 1) * 100,
+                    1,
+                )
+                if current_implied_eps not in (None, 0)
+                else None,
+            }
+        )
+    return {
+        "latest_actual_year": latest_actual.get("year"),
+        "latest_actual_eps": latest_actual_eps,
+        "current_implied_eps": safe_round(current_implied_eps, 4),
+        "report_count": len(reports),
+        "institution_count": len(
+            {str(row.get("institution") or "") for row in reports if row.get("institution")}
+        ),
+        "reports": reports,
+        "consensus": consensus,
+        "coverage": "较充分"
+        if len(reports) >= 5 and len(consensus) >= 2
+        else "一般"
+        if len(reports) >= 2
+        else "不足",
+    }
+
+
+def historical_valuation_snapshot(research: dict[str, Any]) -> dict[str, Any]:
+    code = str(research.get("code") or (research.get("quote") or {}).get("code") or "")
+    cached = read_cache(code, "pe_history", allow_stale=True) if code else None
+    records = (cached or {}).get("data") or []
+    quote = research.get("quote") or {}
+    dates = sorted(
+        str(row.get("date") or "")
+        for row in records
+        if isinstance(row, dict) and row.get("date")
+    )
+    result: dict[str, Any] = {
+        "period": f"{dates[0]}至{dates[-1]}" if dates else "",
+        "sample_days": len(records),
+    }
+    for method, field, current_field in [("PE", "pe_ttm", "pe_ttm"), ("PB", "pb", "pb")]:
+        values = sorted(
+            value
+            for value in (
+                to_float(row.get(field)) for row in records if isinstance(row, dict)
+            )
+            if value is not None and 0.1 <= value <= 200
+        )
+        current = to_float(quote.get(current_field))
+        percentile = (
+            sum(1 for value in values if value <= current) / len(values) * 100
+            if current is not None and current > 0 and len(values) >= 120
+            else None
+        )
+        result[method.lower()] = {
+            "current": safe_round(current, 2),
+            "current_percentile": safe_round(percentile, 1),
+            "valid_sample_days": len(values),
+            "p05": safe_round(numeric_quantile(values, 0.05), 2),
+            "p25": safe_round(numeric_quantile(values, 0.25), 2),
+            "p35": safe_round(numeric_quantile(values, 0.35), 2),
+            "p50": safe_round(numeric_quantile(values, 0.50), 2),
+            "p55": safe_round(numeric_quantile(values, 0.55), 2),
+            "p70": safe_round(numeric_quantile(values, 0.70), 2),
+            "p85": safe_round(numeric_quantile(values, 0.85), 2),
+            "p90": safe_round(numeric_quantile(values, 0.90), 2),
+        }
+    return result
+
+
+def valuation_materials_payload(
+    research: dict[str, Any],
+    evidence_payload: dict[str, Any] | None,
+) -> dict[str, Any]:
+    evidence = evidence_payload or {}
+    annual_ids = {
+        "business_model",
+        "revenue_structure",
+        "production_inventory",
+        "capital_allocation",
+        "risk_factors",
+    }
+    research_ids = {
+        "earnings_review",
+        "industry_view",
+        "forecast_valuation",
+        "catalysts",
+        "risk_assumptions",
+    }
+    annual_topics = [
+        topic
+        for topic in evidence.get("annual_topics") or []
+        if topic.get("id") in annual_ids and (topic.get("snippets") or [])
+    ]
+    research_topics = [
+        topic
+        for topic in evidence.get("research_topics") or []
+        if topic.get("id") in research_ids and (topic.get("snippets") or [])
+    ]
+    trajectory = compact_annual_valuation_trajectory(research)
+    analyst_forecasts = analyst_eps_forecast_snapshot(research)
+    historical_valuation = historical_valuation_snapshot(research)
+    gaps = []
+    if len(trajectory.get("rows") or []) < 3:
+        gaps.append("多年年度盈利轨迹不足3期")
+    if analyst_forecasts.get("report_count", 0) < 2:
+        gaps.append("带数值EPS预测的研报不足2份")
+    if (historical_valuation.get("pe") or {}).get("valid_sample_days", 0) < 120:
+        gaps.append("PE历史有效样本不足120日")
+    if (historical_valuation.get("pb") or {}).get("valid_sample_days", 0) < 120:
+        gaps.append("PB历史有效样本不足120日")
+    quote = research.get("quote") or {}
+    financial_indicators = (research.get("external") or {}).get("financial_indicators") or {}
+    latest_indicator = financial_indicators.get("latest") or {}
+    latest_indicator_values = latest_indicator.get("values") or {}
+    latest_period = dict(research.get("latest_period_financials") or {})
+    latest_assets = to_float(latest_period.get("total_assets"))
+    latest_liabilities = to_float(latest_period.get("total_liabilities"))
+    if latest_assets is not None and latest_liabilities is not None:
+        latest_period["net_assets"] = safe_round(latest_assets - latest_liabilities, 0)
+    current_price = to_float(quote.get("price"))
+    current_pe = to_float(quote.get("pe_ttm"))
+    current_pb = to_float(quote.get("pb"))
+    return {
+        "current_market": {
+            "price": quote.get("price"),
+            "currency": quote.get("currency"),
+            "as_of": quote.get("as_of"),
+            "pe_ttm": quote.get("pe_ttm"),
+            "pb": quote.get("pb"),
+            "market_cap_yi": quote.get("market_cap_yi"),
+            "current_implied_eps": safe_round(current_price / current_pe, 4)
+            if current_price is not None and current_pe is not None and current_pe > 0
+            else None,
+            "current_implied_bvps": safe_round(current_price / current_pb, 4)
+            if current_price is not None and current_pb is not None and current_pb > 0
+            else None,
+        },
+        "annual_fundamentals": trajectory,
+        "latest_period": latest_period,
+        "latest_growth_signals": {
+            "report": latest_indicator.get("report"),
+            "revenue_yoy_pct": latest_indicator_values.get(
+                "calculate_operating_income_yoy_growth_ratio"
+            ),
+            "operating_profit_yoy_pct": latest_indicator_values.get(
+                "calculate_operating_profit_yoy_growth_ratio"
+            ),
+            "parent_net_profit_yoy_pct": latest_indicator_values.get(
+                "calculate_parent_holder_net_profit_yoy_growth_ratio"
+            ),
+            "roe_pct": latest_indicator_values.get("index_weighted_avg_roe"),
+        },
+        "analyst_eps_forecasts": analyst_forecasts,
+        "historical_valuation": historical_valuation,
+        "forecast_table_snippets": (evidence.get("valuation_table_snippets") or [])[:8],
+        "annual_and_periodic_evidence": compact_topic_payload(
+            annual_topics,
+            limit=10,
+            snippet_limit=2,
+            snippet_chars=300,
+        ),
+        "research_evidence": compact_topic_payload(
+            research_topics,
+            limit=10,
+            snippet_limit=2,
+            snippet_chars=300,
+        ),
+        "important_events": compact_event_materials(
+            evidence.get("event_materials"),
+            limit=8,
+        ),
+        "data_gaps": gaps,
+    }
+
+
 def v2_ai_payload(
     research: dict[str, Any],
     evidence_review: dict[str, Any] | None,
@@ -7324,6 +8598,8 @@ def v2_ai_payload(
         "company": research.get("company") or {},
         "company_type": research.get("company_type") or {},
         "data_dates": research.get("data_dates") or {},
+        "latest_period_financials": research.get("latest_period_financials") or {},
+        "financial_indicators": (research.get("external") or {}).get("financial_indicators") or {},
         "rule_cards": cards,
         "qualitative_evidence": research.get("qualitative_evidence") or {},
         "evidence_review": evidence_review or {},
@@ -7332,6 +8608,7 @@ def v2_ai_payload(
         "research_topic_summary": (evidence_payload or {}).get("research_topic_summary") or {},
         "research_topics": compact_topic_payload(((evidence_payload or {}).get("research_topics") or []), limit=12, snippet_limit=2, snippet_chars=240),
         "growth_materials": selected_topics_for_growth(evidence_payload),
+        "valuation_materials": valuation_materials_payload(research, evidence_payload),
         "event_materials": compact_event_materials((evidence_payload or {}).get("event_materials"), limit=12),
     }
 
@@ -7634,6 +8911,196 @@ def valuation_scenario_rows(valuation_review: dict[str, Any]) -> list[dict[str, 
     ]
 
 
+def numeric_quantile(values: list[float], quantile: float) -> float | None:
+    cleaned = sorted(value for value in values if math.isfinite(value))
+    if not cleaned:
+        return None
+    position = max(0.0, min(1.0, quantile)) * (len(cleaned) - 1)
+    lower = int(math.floor(position))
+    upper = int(math.ceil(position))
+    if lower == upper:
+        return cleaned[lower]
+    weight = position - lower
+    return cleaned[lower] * (1 - weight) + cleaned[upper] * weight
+
+
+def historical_multiple_band(
+    code: str,
+    method: str,
+    scenario: str,
+    current_multiple: float | None,
+) -> dict[str, Any] | None:
+    cached = read_cache(code, "pe_history", allow_stale=True)
+    records = (cached or {}).get("data") or []
+    field = "pe_ttm" if method == "PE" else "pb" if method == "PB" else ""
+    if not field or not isinstance(records, list):
+        return None
+    values = [
+        value
+        for value in (to_float(item.get(field)) for item in records if isinstance(item, dict))
+        if value is not None and 0.1 <= value <= 200
+    ]
+    if len(values) < 120:
+        return None
+    if scenario == "悲观":
+        historical_low = numeric_quantile(values, 0.05)
+        historical_high = numeric_quantile(values, 0.25)
+        low = min(historical_low, current_multiple * 0.8) if current_multiple and historical_low else historical_low
+        high = min(historical_high, current_multiple) if current_multiple and historical_high else historical_high
+    elif scenario == "乐观":
+        low = numeric_quantile(values, 0.70)
+        high = numeric_quantile(values, 0.85)
+    else:
+        low = numeric_quantile(values, 0.35)
+        high = numeric_quantile(values, 0.55)
+    dates = sorted(str(item.get("date") or "") for item in records if isinstance(item, dict) and item.get("date"))
+    if low is None or high is None:
+        return None
+    return {
+        "low": min(low, high),
+        "high": max(low, high),
+        "floor": numeric_quantile(values, 0.05),
+        "ceiling": numeric_quantile(values, 0.90),
+        "sample_size": len(values),
+        "period": f"{dates[0]}至{dates[-1]}" if dates else "",
+        "source": f"历史{method}分位",
+    }
+
+
+def build_scenario_valuation(
+    code: str,
+    valuation_review: dict[str, Any],
+    quote: dict[str, Any],
+) -> dict[str, Any]:
+    current_price = to_float(quote.get("price"))
+    current_pe = to_float(quote.get("pe_ttm"))
+    current_pb = to_float(quote.get("pb"))
+    rows = []
+    for item in valuation_scenario_rows(valuation_review):
+        scenario = str(item.get("scenario") or "")
+        probability = to_float(item.get("probability_pct"))
+        method = str(item.get("method") or "").upper()
+        fundamental_change = to_float(item.get("fundamental_change_pct"))
+        forecast_target_year = item.get("forecast_target_year")
+        fundamental_target_value = to_float(item.get("fundamental_target_value"))
+        assumption_source = str(item.get("assumption_source") or "")
+        multiple_low = to_float(item.get("target_multiple_low"))
+        multiple_high = to_float(item.get("target_multiple_high"))
+        current_multiple = current_pe if method == "PE" else current_pb if method == "PB" else None
+        current_fundamental_value = (
+            current_price / current_multiple
+            if current_price is not None
+            and current_price > 0
+            and current_multiple is not None
+            and current_multiple > 0
+            else None
+        )
+        fundamental_change_source = "AI累计变化假设"
+        if (
+            fundamental_target_value is not None
+            and fundamental_target_value > 0
+            and current_fundamental_value is not None
+            and current_fundamental_value > 0
+        ):
+            fundamental_change = (
+                fundamental_target_value / current_fundamental_value - 1
+            ) * 100
+            fundamental_change_source = "目标EPS/BVPS反算"
+        historical_band = historical_multiple_band(code, method, scenario, current_multiple)
+        if historical_band:
+            if multiple_low is not None and multiple_high is not None:
+                floor = historical_band.get("floor")
+                ceiling = historical_band.get("ceiling")
+                if scenario == "悲观" and current_multiple:
+                    floor = min(floor, current_multiple * 0.8) if floor is not None else current_multiple * 0.8
+                    ceiling = min(ceiling, current_multiple) if ceiling is not None else current_multiple
+                if floor is not None and ceiling is not None:
+                    multiple_low = max(floor, min(ceiling, multiple_low))
+                    multiple_high = max(floor, min(ceiling, multiple_high))
+                if multiple_low > multiple_high:
+                    multiple_low, multiple_high = multiple_high, multiple_low
+                multiple_source = "AI情景假设（历史分位约束）"
+            else:
+                multiple_low = historical_band["low"]
+                multiple_high = historical_band["high"]
+                multiple_source = historical_band["source"]
+        else:
+            multiple_source = "AI情景假设"
+        value_low = None
+        value_high = None
+        upside_low = None
+        upside_high = None
+        if (
+            current_price is not None
+            and current_price > 0
+            and current_multiple is not None
+            and current_multiple > 0
+            and fundamental_change is not None
+            and multiple_low is not None
+            and multiple_high is not None
+            and multiple_low > 0
+            and multiple_high > 0
+        ):
+            factor = max(0.05, 1 + fundamental_change / 100)
+            value_low = current_price * factor * min(multiple_low, multiple_high) / current_multiple
+            value_high = current_price * factor * max(multiple_low, multiple_high) / current_multiple
+            upside_low = (value_low / current_price - 1) * 100
+            upside_high = (value_high / current_price - 1) * 100
+        rows.append(
+            {
+                "scenario": scenario,
+                "probability_pct": probability,
+                "trigger": str(item.get("trigger") or ""),
+                "risk": str(item.get("risk") or ""),
+                "method": method or "无法估算",
+                "fundamental_label": "每股盈利累计变化" if method == "PE" else "每股净资产累计变化" if method == "PB" else "基本面变化",
+                "fundamental_change_pct": fundamental_change,
+                "fundamental_change_source": fundamental_change_source,
+                "current_fundamental_value": safe_round(current_fundamental_value, 4),
+                "fundamental_target_value": safe_round(fundamental_target_value, 4),
+                "forecast_target_year": forecast_target_year,
+                "assumption_source": assumption_source,
+                "target_multiple_low": multiple_low,
+                "target_multiple_high": multiple_high,
+                "current_multiple": current_multiple,
+                "value_low": safe_round(value_low, 2),
+                "value_high": safe_round(value_high, 2),
+                "upside_low_pct": safe_round(upside_low, 1),
+                "upside_high_pct": safe_round(upside_high, 1),
+                "basis": (
+                    (
+                        (
+                            f"{historical_band['period']}的{historical_band['source']}区间，"
+                            f"样本{historical_band['sample_size']}日；"
+                        )
+                        if historical_band
+                        else ""
+                    )
+                    + (
+                        f"{forecast_target_year or '目标期'}"
+                        f"{'EPS' if method == 'PE' else 'BVPS' if method == 'PB' else '基本面'}"
+                        f"{safe_round(fundamental_target_value, 4)}，"
+                        f"相对当前隐含值{safe_round(current_fundamental_value, 4)}反算；"
+                        if fundamental_target_value is not None
+                        and current_fundamental_value is not None
+                        else ""
+                    )
+                    + (f"假设类型：{assumption_source}；" if assumption_source else "")
+                    + f"基本面依据：{str(item.get('basis') or '材料不足')}"
+                )[:460],
+                "multiple_source": multiple_source,
+                "available": value_low is not None and value_high is not None,
+            }
+        )
+    return {
+        "current_price": current_price,
+        "currency": quote.get("currency") or "CNY",
+        "horizon": "未来1-3年",
+        "method_note": "目标价值由当前每股盈利/净资产、情景基本面变化和目标估值倍数统一计算；情景概率为AI基于当前证据给出的相对权重，不代表统计学胜率。",
+        "rows": rows,
+    }
+
+
 def governance_analysis_rows(
     governance_card: dict[str, Any],
     governance_review: dict[str, Any],
@@ -7680,6 +9147,106 @@ def metric_display_text(value: Any) -> str:
     if isinstance(raw_value, (int, float)):
         return f"{safe_round(float(raw_value), 2)}{unit}"
     return f"{raw_value}{unit}"
+
+
+def growth_capital_quality_rows(
+    growth_review: dict[str, Any],
+    financial_card: dict[str, Any],
+    governance_card: dict[str, Any],
+) -> list[dict[str, Any]]:
+    raw_rows = growth_review.get("capital_quality_rows") or []
+    rows_by_dimension = {
+        str(item.get("dimension") or ""): dict(item)
+        for item in raw_rows
+        if isinstance(item, dict) and item.get("dimension")
+    }
+    financial_metrics = financial_card.get("metrics") or {}
+    governance_metrics = governance_card.get("metrics") or {}
+
+    capex = metric_display_text(governance_metrics.get("近五年资本开支/经营现金流"))
+    cash_retention = metric_display_text(governance_metrics.get("资本开支后自由现金保留率"))
+    cash_conversion = metric_display_text(financial_metrics.get("经营现金流/净利润"))
+    retained_return = metric_display_text(governance_metrics.get("留存利润增量回报代理"))
+    leverage = metric_display_text(financial_metrics.get("资产负债率"))
+    cash_to_liabilities = metric_display_text(financial_metrics.get("现金/负债"))
+
+    objective_status = {
+        "资本开支强度": f"近五年资本开支/经营现金流 {capex}" if capex != "-" else "",
+        "现金流自我支持": "；".join(
+            text
+            for text in [
+                f"资本开支后自由现金保留率 {cash_retention}" if cash_retention != "-" else "",
+                f"经营现金流/净利润 {cash_conversion}" if cash_conversion != "-" else "",
+            ]
+            if text
+        ),
+        "增量回报线索": (
+            f"留存利润增量回报代理 {retained_return}（仅为代理线索，不等于增量ROIC）"
+            if retained_return != "-"
+            else ""
+        ),
+        "外部融资依赖": "；".join(
+            text
+            for text in [
+                f"资产负债率 {leverage}" if leverage != "-" else "",
+                f"现金/负债 {cash_to_liabilities}" if cash_to_liabilities != "-" else "",
+            ]
+            if text
+        ),
+    }
+    ordered_dimensions = [
+        "资本开支强度",
+        "营运资金占用",
+        "现金流自我支持",
+        "增量回报线索",
+        "外部融资依赖",
+    ]
+    rows = []
+    for dimension in ordered_dimensions:
+        raw = rows_by_dimension.get(dimension) or {}
+        status = objective_status.get(dimension) or str(raw.get("status") or "材料未披露")
+        comment = str(raw.get("comment") or "")
+        if dimension == "资本开支强度" and capex != "-":
+            comment = "该比率用于观察扩张的资本强度，仍需结合维护性资本开支、在建工程和未来产能计划复核。"
+        if dimension == "现金流自我支持" and cash_retention != "-":
+            comment = "自由现金保留率反映扣除资本开支后的现金余量；仍需结合净现比和营运资金变化判断自我造血质量。"
+        if dimension == "增量回报线索":
+            comment = "该指标只提供留存资金与利润改善的代理线索，需结合新增产能、项目兑现和真实增量回报交叉验证。"
+        if dimension == "外部融资依赖" and objective_status.get(dimension):
+            comment = "现有资产负债指标可用于观察融资压力，是否依赖外部融资仍需结合有息负债和融资现金流明细复核。"
+        rows.append(
+            {
+                "dimension": dimension,
+                "status": status,
+                "comment": comment or "当前材料不足，需结合后续定期报告继续验证。",
+            }
+        )
+    return rows
+
+
+def growth_capital_quality_summary(
+    growth_review: dict[str, Any],
+    financial_card: dict[str, Any],
+    governance_card: dict[str, Any],
+) -> str:
+    financial_metrics = financial_card.get("metrics") or {}
+    governance_metrics = governance_card.get("metrics") or {}
+    capex = metric_display_text(governance_metrics.get("近五年资本开支/经营现金流"))
+    cash_retention = metric_display_text(governance_metrics.get("资本开支后自由现金保留率"))
+    cash_conversion = metric_display_text(financial_metrics.get("经营现金流/净利润"))
+    if any(value != "-" for value in [capex, cash_retention, cash_conversion]):
+        facts = []
+        if capex != "-":
+            facts.append(f"近五年资本开支/经营现金流为{capex}")
+        if cash_retention != "-":
+            facts.append(f"资本开支后自由现金保留率为{cash_retention}")
+        if cash_conversion != "-":
+            facts.append(f"经营现金流/净利润为{cash_conversion}")
+        return (
+            "，".join(facts)
+            + "。这些指标用于判断增长的资金负担和现金自给能力；营运资金、外部融资及真实增量回报仍需结合明细持续验证。"
+        )[:220]
+    return str(growth_review.get("capital_quality_summary") or "")[:220]
 
 
 def build_v2_score(
@@ -7779,6 +9346,16 @@ def build_v2_score(
             item["is_financial_growth"] = is_financial_growth_card(growth_card)
             item["historical_rows"] = growth_historical_rows(growth_card, growth_ai_review)
             item["forecast_rows"] = growth_forecast_rows(growth_ai_review, growth_card)
+            item["capital_quality_rows"] = growth_capital_quality_rows(
+                growth_ai_review,
+                financial_card,
+                governance_card,
+            )
+            item["capital_quality_summary"] = growth_capital_quality_summary(
+                growth_ai_review,
+                financial_card,
+                governance_card,
+            )
             item["ai_summary"] = (
                 growth_ai_review.get("summary")
                 or item.get("ai_reason")
@@ -7821,8 +9398,16 @@ def build_v2_score(
             "overall": str(ai_score.get("overall") or "")[:220],
             "as_of": (ai_result or {}).get("as_of"),
         },
+        "business_model": ai_score.get("business_model") or {"summary": "", "items": []},
         "dimensions": dimensions,
         "risk_alerts": list(dict.fromkeys(str(item) for item in risk_alerts if item))[:8],
+        "reverse_validation": ai_score.get("reverse_validation")
+        or {"bear_case": "", "failure_conditions": [], "next_report_checks": []},
+        "scenario_valuation": build_scenario_valuation(
+            normalized,
+            valuation_ai_review,
+            research.get("quote") or {},
+        ),
         "ai": ai_result or {"configured": None, "cached": False, "score": None},
         "refresh": research.get("refresh") or {},
     }
@@ -7947,6 +9532,35 @@ def build_research(code: str, *, schedule_updates: bool = True) -> dict[str, Any
     refresh_scheduled = schedule_refresh(normalized) if schedule_updates and refresh_needed else False
     results = cache_snapshot(normalized)
     result_map = {item["name"]: item for item in results}
+    if not result_map["quote"]["ok"] and result_map.get("pe_history", {}).get("ok"):
+        company_data = (result_map.get("company") or {}).get("data") or {}
+        if not company_data.get("name"):
+            company_data = {**company_data, "name": infer_company_name_from_results(results)}
+        fallback_quote = quote_from_pe_history(
+            normalized,
+            result_map["pe_history"].get("data") or [],
+            company_data,
+        )
+        if fallback_quote:
+            result_map["quote"] = {
+                "name": "quote",
+                "ok": True,
+                "data": fallback_quote,
+                "error": "实时行情暂未取得，使用PE历史最新收盘兜底",
+                "cached": True,
+                "cache_stale": False,
+                "fallback": True,
+                "as_of": fallback_quote.get("as_of"),
+            }
+    elif result_map["quote"]["ok"]:
+        quote_data = result_map["quote"].get("data") or {}
+        if quote_data.get("name") in (None, "", display_code(normalized)):
+            inferred_name = infer_company_name_from_results(results)
+            if inferred_name:
+                result_map["quote"] = {
+                    **result_map["quote"],
+                    "data": {**quote_data, "name": inferred_name},
+                }
     quote = (
         result_map["quote"]["data"]
         if result_map["quote"]["ok"]
@@ -7962,24 +9576,33 @@ def build_research(code: str, *, schedule_updates: bool = True) -> dict[str, Any
     balance_sheet = result_map["balance_sheet"]["data"] if result_map["balance_sheet"]["ok"] else []
     cash_flow = result_map["cash_flow"]["data"] if result_map["cash_flow"]["ok"] else []
 
+    extended_names = (
+        "quarterly_income_statement",
+        "quarterly_balance_sheet",
+        "quarterly_cash_flow",
+        "financial_indicators",
+        "pe_history",
+        "company",
+        "concepts",
+        "reports",
+        "dividends",
+        "buybacks",
+        "holders",
+        "lockup",
+        "announcements",
+        "news",
+        "margin",
+        "block_trades",
+    )
     extended_results = [
         result_map[name]
-        for name in (
-            "pe_history",
-            "company",
-            "concepts",
-            "reports",
-            "dividends",
-            "buybacks",
-            "holders",
-            "lockup",
-            "announcements",
-            "news",
-            "margin",
-            "block_trades",
-        )
+        for name in extended_names
+        if name in result_map
     ]
-    extended_results = [result_map[name] for name in ("quote", "income_statement", "balance_sheet", "cash_flow")] + extended_results
+    extended_results = [
+        result_map[name]
+        for name in ("quote", "income_statement", "balance_sheet", "cash_flow")
+    ] + extended_results
 
     payload = ResearchBundle(
         quote=quote,

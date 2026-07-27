@@ -26,6 +26,8 @@ const el = {
   overviewValuation: document.querySelector("#overview-valuation"),
   overviewTensions: document.querySelector("#overview-tensions"),
   overviewTracking: document.querySelector("#overview-tracking"),
+  businessModelSummary: document.querySelector("#business-model-summary"),
+  businessModelGrid: document.querySelector("#business-model-grid"),
   jobProgress: document.querySelector("#job-progress"),
   jobStage: document.querySelector("#job-stage"),
   jobPercent: document.querySelector("#job-percent"),
@@ -34,6 +36,9 @@ const el = {
   loadingShell: document.querySelector("#loading-shell"),
   dimensionList: document.querySelector("#dimension-list"),
   riskContent: document.querySelector("#risk-content"),
+  scenarioValuationHorizon: document.querySelector("#scenario-valuation-horizon"),
+  scenarioValuationNote: document.querySelector("#scenario-valuation-note"),
+  scenarioValuationContent: document.querySelector("#scenario-valuation-content"),
 };
 
 function normalizeStockCode(value) {
@@ -208,6 +213,33 @@ function renderInvestmentOverview(data) {
   el.overviewTracking.innerHTML = overviewLines(tracking.length ? tracking : ["持续跟踪盈利、现金流和估值变化"]);
 }
 
+function renderBusinessModel(data) {
+  const model = data.business_model || {};
+  const items = model.items || [];
+  el.businessModelSummary.textContent =
+    model.summary || "生成完整 AI 评分后，将从年报、研报和公告中还原公司的产品、客户、收入方式与现金流来源。";
+  el.businessModelSummary.classList.toggle("muted-text", !model.summary);
+  el.businessModelGrid.innerHTML = items.length
+    ? items
+        .map(
+          (item) => `
+            <article class="business-model-item">
+              <span>${escapeHtml(item.dimension || "-")}</span>
+              <strong>${escapeHtml(item.finding || "材料未披露")}</strong>
+              ${item.comment ? `<p>${escapeHtml(item.comment)}</p>` : ""}
+            </article>
+          `
+        )
+        .join("")
+    : `
+      <article class="business-model-item empty">
+        <span>商业模式</span>
+        <strong>等待完整材料分析</strong>
+        <p>该部分不参与评分，用于解释后续五个维度的商业背景。</p>
+      </article>
+    `;
+}
+
 function metricValue(metric) {
   if (!metric || typeof metric !== "object") return "-";
   const value = metric.value;
@@ -364,6 +396,20 @@ function renderGrowthPotential(item) {
   const summaryMuted = item.ai_summary || item.ai_reason ? "" : " muted";
   const aiEvidence = (item.ai_evidence || []).slice(0, 3).map((text) => `<li>${escapeHtml(text)}</li>`).join("");
   const aiRisks = (item.ai_risks || []).slice(0, 3).map((text) => `<li>${escapeHtml(text)}</li>`).join("");
+  const capitalQualityRows = (item.capital_quality_rows || [])
+    .map(
+      (row) => `
+        <tr>
+          <td>${escapeHtml(row.dimension || "-")}</td>
+          <td><strong>${escapeHtml(row.status || "材料未披露")}</strong></td>
+          <td>${escapeHtml(row.comment || "")}</td>
+        </tr>
+      `
+    )
+    .join("");
+  const capitalQualitySummary =
+    item.capital_quality_summary ||
+    "生成完整 AI 评分后，将结合资本开支、营运资金和自由现金流判断增长是否能够自我造血。";
 
   return `
     <article id="dimension-growth-potential" class="dimension-card growth-card ${scoreTone(item.score)}">
@@ -403,6 +449,29 @@ function renderGrowthPotential(item) {
             <tbody>${forecastRows}</tbody>
           </table>
         </div>
+      </div>
+      <div class="growth-table-block capital-quality-block">
+        <div class="table-title">
+          <strong>增长质量与资金需求</strong>
+        </div>
+        <div class="resilience-table-wrap">
+          <table class="resilience-table">
+            <thead>
+              <tr>
+                <th>核心维度</th>
+                <th>当前状态</th>
+                <th>AI 点评</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${
+                capitalQualityRows ||
+                `<tr><td>资金效率</td><td><strong>等待材料分析</strong></td><td>${escapeHtml(capitalQualitySummary)}</td></tr>`
+              }
+            </tbody>
+          </table>
+        </div>
+        <p class="capital-quality-summary">${escapeHtml(capitalQualitySummary)}</p>
       </div>
       <div class="ai-note${summaryMuted}">
         <strong>AI 总结</strong>
@@ -601,9 +670,142 @@ function renderDimensions(data) {
 
 function renderRisks(data) {
   const risks = data.risk_alerts || [];
-  el.riskContent.innerHTML = risks.length
-    ? risks.map((item) => `<article class="risk-item"><strong>${escapeHtml(item)}</strong><span>需要复核</span></article>`).join("")
-    : `<article class="risk-item clear"><strong>暂无明显风险提示</strong><span>当前没有规则红线或 AI 风险提示。</span></article>`;
+  const reverse = data.reverse_validation || {};
+  const failureConditions = reverse.failure_conditions || [];
+  const nextChecks = reverse.next_report_checks || [];
+  const bearCase = reverse.bear_case || "生成完整 AI 评分后，将给出当前证据支持的最强看空逻辑。";
+  const conditionRows = failureConditions.length
+    ? failureConditions
+        .map(
+          (item) => `
+            <tr>
+              <td><strong>${escapeHtml(item.signal || "-")}</strong></td>
+              <td>${escapeHtml(item.trigger || "-")}</td>
+              <td>${escapeHtml(item.implication || "-")}</td>
+            </tr>
+          `
+        )
+        .join("")
+    : `<tr><td><strong>投资逻辑失效信号</strong></td><td>等待完整材料分析</td><td>尚未形成可验证条件</td></tr>`;
+  const riskItems = risks.length
+    ? risks.map((item) => `<li>${escapeHtml(item)}</li>`).join("")
+    : "<li>当前没有规则红线或明确的 AI 风险提示。</li>";
+  const checkItems = nextChecks.length
+    ? nextChecks.map((item) => `<li>${escapeHtml(item)}</li>`).join("")
+    : "<li>持续复核核心业务增长、利润质量与现金流变化。</li>";
+
+  el.riskContent.innerHTML = `
+    <article class="bear-case">
+      <span>最强看空逻辑</span>
+      <p>${escapeHtml(bearCase)}</p>
+    </article>
+    <div class="failure-table-wrap">
+      <table class="failure-table">
+        <thead>
+          <tr>
+            <th>观察信号</th>
+            <th>重审条件</th>
+            <th>影响判断</th>
+          </tr>
+        </thead>
+        <tbody>${conditionRows}</tbody>
+      </table>
+    </div>
+    <div class="risk-review-grid">
+      <article>
+        <span>当前风险提示</span>
+        <ul>${riskItems}</ul>
+      </article>
+      <article>
+        <span>下一份报告重点检查</span>
+        <ul>${checkItems}</ul>
+      </article>
+    </div>
+  `;
+}
+
+function signedPct(value) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) return "-";
+  const number = Number(value);
+  return `${number > 0 ? "+" : ""}${n(number, 1)}%`;
+}
+
+function valuationCurrencyPrefix(currency) {
+  const code = String(currency || "").toUpperCase();
+  if (code.includes("HKD")) return "HK$";
+  if (code.includes("USD")) return "$";
+  return "¥";
+}
+
+function renderScenarioValuation(data) {
+  const valuation = data.scenario_valuation || {};
+  const rows = valuation.rows || [];
+  const prefix = valuationCurrencyPrefix(valuation.currency);
+  el.scenarioValuationHorizon.textContent = valuation.horizon || "未来1-3年";
+  el.scenarioValuationNote.textContent =
+    valuation.method_note || "目标价值依据情景基本面变化和合理估值倍数计算，不构成目标价承诺。";
+  const body = rows.length
+    ? rows
+        .map((row) => {
+          const fundamental =
+            row.fundamental_change_pct === null || row.fundamental_change_pct === undefined
+              ? "材料不足"
+              : `${row.fundamental_label || "基本面变化"} ${signedPct(row.fundamental_change_pct)}`;
+          const probability =
+            row.probability_pct === null || row.probability_pct === undefined
+              ? "-"
+              : `${n(row.probability_pct, 0)}%`;
+          const multiple =
+            row.target_multiple_low === null || row.target_multiple_high === null
+              ? "材料不足"
+              : `${n(row.target_multiple_low, 1)}-${n(row.target_multiple_high, 1)}x ${row.method || ""}`;
+          const value = row.available
+            ? `${prefix}${n(row.value_low, 2)}-${prefix}${n(row.value_high, 2)}`
+            : "无法可靠估算";
+          const upside = row.available
+            ? `${signedPct(row.upside_low_pct)} 至 ${signedPct(row.upside_high_pct)}`
+            : "-";
+          return `
+            <tr>
+              <td><strong>${escapeHtml(row.scenario || "-")}</strong><small>${escapeHtml(row.trigger || "")}</small></td>
+              <td><strong>${escapeHtml(probability)}</strong></td>
+              <td>${escapeHtml(fundamental)}</td>
+              <td>${escapeHtml(multiple)}</td>
+              <td><strong>${escapeHtml(value)}</strong></td>
+              <td>${escapeHtml(upside)}</td>
+              <td>${escapeHtml(row.basis || row.risk || "材料不足")}</td>
+            </tr>
+          `;
+        })
+        .join("")
+    : `
+      <tr>
+        <td><strong>待生成</strong></td>
+        <td colspan="6">生成完整 AI 评分后显示悲观、基准和乐观情景下的估值区间。</td>
+      </tr>
+    `;
+  el.scenarioValuationContent.innerHTML = `
+    <div class="scenario-valuation-summary">
+      <span>当前价格</span>
+      <strong>${valuation.current_price ? `${prefix}${n(valuation.current_price, 2)}` : "-"}</strong>
+    </div>
+    <div class="scenario-valuation-table-wrap">
+      <table class="scenario-valuation-table">
+        <thead>
+          <tr>
+            <th>情景与触发条件</th>
+            <th>情景概率</th>
+            <th>基本面假设</th>
+            <th>估值倍数</th>
+            <th>推导价值区间</th>
+            <th>相对现价</th>
+            <th>假设依据</th>
+          </tr>
+        </thead>
+        <tbody>${body}</tbody>
+      </table>
+    </div>
+  `;
 }
 
 function drawRadar(data) {
@@ -727,7 +929,10 @@ function render(data) {
   const dates = data.data_dates || {};
   const freshness = [
     dates.quote_as_of ? `行情 ${shortDate(dates.quote_as_of)}` : "",
-    dates.income_statement ? `财报 ${shortDate(dates.income_statement)}` : "",
+    dates.income_statement ? `年报 ${shortDate(dates.income_statement)}` : "",
+    dates.latest_quarterly_statement
+      ? `最新报表 ${shortDate(dates.latest_quarterly_statement)}`
+      : "",
     dates.latest_announcement ? `公告 ${shortDate(dates.latest_announcement)}` : "",
   ].filter(Boolean);
   el.dataFreshness.textContent = freshness.join("  ·  ");
@@ -742,7 +947,10 @@ function render(data) {
   el.printReportMeta.textContent = [
     `${quote.name || company.name || "-"}（${quote.code || data.code || "-"}）`,
     quote.market_cap_yi ? `总市值 ${marketCapText(quote)}` : "",
-    dates.income_statement ? `财报日期 ${shortDate(dates.income_statement)}` : "",
+    dates.income_statement ? `年报 ${shortDate(dates.income_statement)}` : "",
+    dates.latest_quarterly_statement
+      ? `最新报表 ${shortDate(dates.latest_quarterly_statement)}`
+      : "",
     `评分版本 ${data.rubric_version || "-"}`,
   ]
     .filter(Boolean)
@@ -751,8 +959,10 @@ function render(data) {
   el.refreshAiButton.disabled = false;
 
   renderInvestmentOverview(data);
+  renderBusinessModel(data);
   renderDimensions(data);
   renderRisks(data);
+  renderScenarioValuation(data);
   resultBox.hidden = false;
   window.requestAnimationFrame(() => {
     drawRadar(data);
