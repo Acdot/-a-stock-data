@@ -19,6 +19,15 @@ if not defined AI_API_KEY (
   echo Create a .env file from .env.example if you want AI scoring/explanations.
   echo.
 )
+
+powershell -NoProfile -Command "if (Get-NetTCPConnection -LocalPort 8000 -State Listen -ErrorAction SilentlyContinue) { exit 0 } else { exit 1 }"
+if not errorlevel 1 (
+  echo Valuation platform is already running. Opening the dashboard.
+  start "" "http://127.0.0.1:8000/static/modern.html"
+  exit /b 0
+)
+
+start "" powershell.exe -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 2; Start-Process 'http://127.0.0.1:8000/static/modern.html'"
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 echo.
 echo Server stopped. Press any key to close this window.
